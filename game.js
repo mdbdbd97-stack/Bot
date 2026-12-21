@@ -290,6 +290,7 @@ const state = {
   currentRound: 0,
   roundSeq: 0,
   wordQueue: [],
+  selectedCategory: "مختلط",
   currentWordObj: null,
   revealedHints: 0,
   extraHintUsed: false,
@@ -329,6 +330,51 @@ function shuffleArray(arr) {
     [c[i], c[j]] = [c[j], c[i]];
   }
   return c;
+}
+
+// يختار أسئلة عشوائية جديدة، ويتجنب إعادة أسئلة المباريات السابقة
+// على جهاز المضيف إلى أن تُستهلك أسئلة التصنيف كلها.
+function questionKey(item) {
+  return `${String(item.category || "عام").trim()}::${normalizeArabic(String(item.word || ""))}`;
+}
+
+function getUsedQuestionKeys(category) {
+  try {
+    const raw = localStorage.getItem(`botq_used_questions_v1_${category}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveUsedQuestionKeys(category, keys) {
+  try {
+    localStorage.setItem(`botq_used_questions_v1_${category}`, JSON.stringify([...keys]));
+  } catch (_) { /* التخزين المحلي اختياري */ }
+}
+
+function buildFreshWordQueue() {
+  const category = state.selectedCategory || "مختلط";
+  const pool = category === "مختلط"
+    ? wordBank
+    : wordBank.filter(item => item.category === category);
+  if (!pool.length) return [];
+
+  const wanted = Math.min(Math.max(1, Number(state.totalRounds) || 1), pool.length);
+  let used = getUsedQuestionKeys(category);
+  let available = pool.filter(item => !used.has(questionKey(item)));
+
+  // إذا انتهت الأسئلة غير المستخدمة في هذا التصنيف، ابدأ دورة جديدة.
+  if (available.length < wanted) {
+    used = new Set();
+    available = pool.slice();
+  }
+
+  const selected = shuffleArray(available).slice(0, wanted);
+  selected.forEach(item => used.add(questionKey(item)));
+  saveUsedQuestionKeys(category, used);
+  return selected;
 }
 
 function applyInviteFromUrl() {
@@ -617,7 +663,8 @@ async function enterRoomLobby() {
   }
 
   const cat = el("categorySelect").value;
-  const pool = cat === "مختلط" ? wordBank : wordBank.filter(w => w.category === cat);
+  state.selectedCategory = cat || "مختلط";
+  const pool = state.selectedCategory === "مختلط" ? wordBank : wordBank.filter(w => w.category === state.selectedCategory);
   if (!pool.length) {
     el("lobbyError").textContent = "لا توجد أسئلة في هذا التصنيف.";
     return;
@@ -661,6 +708,13 @@ async function enterRoomLobby() {
 async function hostStartMatch() {
   if (!state.isHost) return;
   clearTimers();
+  // كل مباراة تحصل على مجموعة عشوائية جديدة، مع تجنب الأسئلة المستخدمة سابقاً.
+  state.wordQueue = buildFreshWordQueue();
+  if (!state.wordQueue.length) {
+    if (el("lobbyError")) el("lobbyError").textContent = "لا توجد أسئلة متاحة في هذا التصنيف.";
+    return;
+  }
+  state.totalRounds = state.wordQueue.length;
   state.matchFinished = false;
   state.p1Score = 0;
   state.p2Score = 0;
