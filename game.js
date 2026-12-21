@@ -2,7 +2,7 @@ const QUESTIONS_URL = "./data/questions.json";
 const HINT_DURATION_MS = 40000;
 const ANSWER_DURATION_MS = 10000;
 const HINT_POINTS = [50, 30, 15];
-const PRESENCE_TTL_MS = 15000;
+const PRESENCE_TTL_MS = 45000;
 
 const FIREBASE_DB_URL = "https://botq-1e13f-default-rtdb.asia-southeast1.firebasedatabase.app";
 
@@ -12,7 +12,33 @@ const ROOM_SYNC = {
   channel: null,
   source: null,
   heartbeatTimer: null,
+  pollTimer: null,
   lastRemoteTs: 0,
+
+  startPolling(roomCode, onRoomUpdate) {
+    this.stopPolling();
+    if (!FIREBASE_DB_URL) return;
+    const url = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`;
+
+    const pull = async () => {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data) onRoomUpdate(data);
+      } catch (_) {}
+    };
+
+    pull();
+    this.pollTimer = setInterval(pull, 2500);
+  },
+
+  stopPolling() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  },
 
   connect(roomCode, onRoomUpdate) {
     this.disconnect();
@@ -20,23 +46,27 @@ const ROOM_SYNC = {
 
     if (FIREBASE_DB_URL) {
       const url = `${FIREBASE_DB_URL}/rooms/${safeRoom}.json`;
-      this.source = new EventSource(url);
+      try {
+        this.source = new EventSource(url);
 
-      const handlePayload = (raw) => {
-        if (!raw || raw === "null") return;
-        try {
-          const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-          if (!data) return;
-          onRoomUpdate(data);
-        } catch (_) {}
-      };
+        const handlePayload = (raw) => {
+          if (!raw || raw === "null") return;
+          try {
+            const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+            if (!data) return;
+            onRoomUpdate(data);
+          } catch (_) {}
+        };
 
-      this.source.addEventListener("put", (e) => {
-        try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
-      });
-      this.source.addEventListener("patch", (e) => {
-        try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
-      });
+        this.source.addEventListener("put", (e) => {
+          try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
+        });
+        this.source.addEventListener("patch", (e) => {
+          try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
+        });
+      } catch (_) {}
+
+      this.startPolling(roomCode, onRoomUpdate);
     } else {
       this.channel = new BroadcastChannel(`bot_challenge_${roomCode}`);
       this.channel.onmessage = (e) => {
@@ -121,6 +151,7 @@ const ROOM_SYNC = {
   disconnect() {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
+    this.stopPolling();
     if (this.source) { this.source.close(); this.source = null; }
     if (this.channel) { this.channel.close(); this.channel = null; }
   }
@@ -268,6 +299,7 @@ function shuffleArray(arr) {
   }
   return c;
 }
+
 function applyInviteFromUrl() {
   const params = new URLSearchParams(window.location.search);
   const invitedRoom = (params.get("room") || "").trim().toUpperCase();
@@ -298,7 +330,10 @@ async function loadBank() {
 }
 
 function isMemberActive(member) {
-  return Boolean(member && member.lastSeen && (Date.now() - member.lastSeen) < PRESENCE_TTL_MS);
+  if (!member) return false;
+  if (member.clientId === clientId) return true;
+  const ts = Number(member.lastSeen || member.joinedAt || 0);
+  return ts > 0 && (Date.now() - ts) < PRESENCE_TTL_MS;
 }
 
 function updateScoresUI() {
@@ -439,7 +474,7 @@ async function enterRoomLobby() {
 
   let existing = null;
   if (FIREBASE_DB_URL) {
-    const res = await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`).catch(() => null);
+    const res = await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`, { cache: "no-store" }).catch(() => null);
     if (res?.ok) existing = await res.json().catch(() => null);
   }
 
@@ -455,6 +490,7 @@ async function enterRoomLobby() {
   state.isHost = state.mySeat === "teamA";
 
   if (el("waitRoomCode")) el("waitRoomCode").textContent = roomCode;
+  if (el("inviteStatusText")) el("inviteStatusText").textContent = "";
   showScreen("waitingScreen");
 
   ROOM_SYNC.connect(roomCode, applyRoomSnapshot);
@@ -611,6 +647,7 @@ el("soundToggleBtn").addEventListener("click", () => {
   el("soundIcon").textContent = soundEnabled ? "🔊" : "🔇";
   el("soundLabel").textContent = soundEnabled ? "الصوت: يعمل" : "الصوت: مكتوم";
 });
+
 document.querySelectorAll(".round-choice").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".round-choice").forEach(b => b.className = "round-choice flex-1 py-2 rounded-lg text-sm font-bold text-slate-300 cursor-pointer");
@@ -618,8 +655,23 @@ document.querySelectorAll(".round-choice").forEach(btn => {
     state.totalRounds = parseInt(btn.dataset.rounds, 10);
   });
 });
+
 el("startGameBtn").addEventListener("click", enterRoomLobby);
+
+if (el("copyInviteBtn")) {
+  el("copyInviteBtn").addEventListener("click", async () => {
+    const link = getInviteLink(state.roomCode);
+    try {
+      await navigator.clipboard.writeText(link);
+      if (el("inviteStatusText")) el("inviteStatusText").textContent = "تم نسخ الرابط!";
+    } catch (_) {
+      window.prompt("انسخ رابط الدعوة:", link);
+    }
+  });
+}
+
 if (el("hostStartMatchBtn")) el("hostStartMatchBtn").addEventListener("click", hostStartMatch);
+
 if (el("leaveRoomBtn")) {
   el("leaveRoomBtn").addEventListener("click", async () => {
     clearTimers();
@@ -628,15 +680,19 @@ if (el("leaveRoomBtn")) {
     showScreen("startScreen");
   });
 }
+
 el("playAgainBtn").addEventListener("click", hostStartMatch);
+
 el("changeNamesBtn").addEventListener("click", async () => {
   clearTimers();
   await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
   ROOM_SYNC.disconnect();
   showScreen("startScreen");
 });
+
 el("p1BuzzerBtn").addEventListener("click", () => triggerBuzzer(1));
 el("p2BuzzerBtn").addEventListener("click", () => triggerBuzzer(2));
+
 if (el("extraHintBtn")) {
   el("extraHintBtn").addEventListener("click", async () => {
     if (state.extraHintUsed || !state.roundActive || state.roundEnded || !state.currentWordObj) return;
@@ -648,6 +704,7 @@ if (el("extraHintBtn")) {
     renderHintCard(2, `أول حرف: "${w[0]}" — عدد الحروف: ${w.length}`, true);
   });
 }
+
 el("answerForm").addEventListener("submit", (e) => {
   e.preventDefault();
   if (state.activePlayer === null || state.roundEnded || !state.currentWordObj) return;
@@ -666,13 +723,17 @@ el("answerForm").addEventListener("submit", (e) => {
     handleWrong(p, "إجابة خاطئة!");
   }
 });
+
 window.addEventListener("keydown", (e) => {
   if (el("gameScreen").classList.contains("hidden-screen") || document.activeElement === el("answerInput")) return;
   const k = e.key.toLowerCase();
   if (k === "a" || k === "ش") triggerBuzzer(1);
   if (k === "l" || k === "م") triggerBuzzer(2);
 });
+
 window.addEventListener("beforeunload", () => {
   ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
 });
+
+applyInviteFromUrl();
 loadBank().catch(err => { el("lobbyError").textContent = err.message; });
