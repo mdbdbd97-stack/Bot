@@ -96,18 +96,35 @@
 
     <!-- شاشة انتظار دخول اللاعب/الفريق الثاني -->
     <section id="waitingScreen" class="hidden-screen glass-card rounded-3xl p-6 sm:p-10 text-center animate-hint">
-      <div class="text-4xl mb-3">⏳</div>
-      <h2 class="text-2xl sm:text-3xl font-black mb-2">الغرفة جاهزة: <span id="waitRoomCode" class="text-cyan-400">TEAM77</span></h2>
-      <p class="text-slate-300 text-sm mb-6">لن تبدأ اللعبة إلا بعد دخول الفريق الثاني إلى نفس رمز الغرفة.</p>
-
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md mx-auto mb-6">
-        <div id="slotTeamA" class="rounded-2xl p-4 bg-slate-900/80 border border-cyan-500/30 font-bold">
-          🔵 الفريق 1: <span id="slotAStatus">بانتظار الدخول...</span>
-        </div>
-        <div id="slotTeamB" class="rounded-2xl p-4 bg-slate-900/80 border border-rose-500/30 font-bold">
-          🔴 الفريق 2: <span id="slotBStatus">بانتظار الدخول...</span>
-        </div>
+      <div class="flex flex-wrap items-center justify-center gap-2 mb-5">
+  <button id="copyInviteBtn" type="button"
+    class="px-4 py-2 rounded-xl bg-violet-600/30 hover:bg-violet-600/50 border border-violet-400/40 text-violet-100 text-xs sm:text-sm font-bold cursor-pointer">
+    🔗 نسخ رابط الدعوة
+  </button>
+  <span id="inviteStatusText" class="text-xs text-emerald-300 font-bold"></span>
       </div>
+      
+     <div class="text-4xl mb-3">⏳</div>
+<h2 class="text-2xl sm:text-3xl font-black mb-2">الغرفة جاهزة: <span id="waitRoomCode" class="text-cyan-400">TEAM77</span></h2>
+<p class="text-slate-300 text-sm mb-4">لن تبدأ اللعبة إلا بعد دخول الفريق الثاني إلى نفس رمز الغرفة.</p>
+
+<div class="flex flex-wrap items-center justify-center gap-2 mb-6">
+  <button id="copyInviteBtn" type="button"
+    class="px-4 py-2 rounded-xl bg-violet-600/30 hover:bg-violet-600/50 border border-violet-400/40 text-violet-100 text-xs sm:text-sm font-bold cursor-pointer">
+    🔗 نسخ رابط الدعوة
+  </button>
+  <span id="inviteStatusText" class="text-xs text-emerald-300 font-bold"></span>
+</div>
+
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md mx-auto mb-6">
+  <div id="slotTeamA" class="rounded-2xl p-4 bg-slate-900/80 border border-cyan-500/30 font-bold">
+    🔵 الفريق 1: <span id="slotAStatus">بانتظار الدخول...</span>
+  </div>
+  <div id="slotTeamB" class="rounded-2xl p-4 bg-slate-900/80 border border-rose-500/30 font-bold">
+    🔴 الفريق 2: <span id="slotBStatus">بانتظار الدخول...</span>
+  </div>
+</div>
+
 
       <button id="hostStartMatchBtn" type="button" disabled
         class="px-10 py-3.5 rounded-2xl bg-gradient-to-l from-emerald-500 to-teal-500 disabled:opacity-40 font-black text-white cursor-pointer">
