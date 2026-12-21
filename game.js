@@ -7,7 +7,16 @@ const ROOM_CLEANUP_DELAY_MS = 6000;
 
 const FIREBASE_DB_URL = "https://botq-1e13f-default-rtdb.asia-southeast1.firebasedatabase.app";
 
-const clientId = "c_" + Math.random().toString(36).slice(2, 10);
+const clientId = (() => {
+  let id = localStorage.getItem("chain_player_id_v1");
+  if (!id) { id = "p_" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : Math.random().toString(36).slice(2) + Date.now().toString(36)); localStorage.setItem("chain_player_id_v1", id); }
+  return id;
+})();
+const PLAYER_PROFILE_KEY = "chain_player_profile_v1";
+const SPARK_REWARD_PER_AD = 25;
+const EXTRA_HINT_COST = 50;
+let roomEntryMode = "join";
+let playerProfile = { name: "", sparks: 0, points: 0 };
 
 const ROOM_SYNC = {
   channel: null,
@@ -185,49 +194,48 @@ const ROOM_SYNC = {
 };
 
 async function showRewardedAd() {
-  if (window.Capacitor?.Plugins?.AdMob) {
-    try {
-      await window.Capacitor.Plugins.AdMob.prepareRewardVideoAd({
-        adId: "ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY"
-      });
-      const res = await window.Capacitor.Plugins.AdMob.showRewardVideoAd();
-      return Boolean(res?.type || res);
-    } catch (_) {
-      return false;
-    }
+  const admob = window.Capacitor?.Plugins?.AdMob;
+  const adId = window.CHAIN_REWARDED_AD_UNIT_ID || "";
+  if (!admob || !adId || adId.includes("XXXX")) {
+    const status = el("adHomeStatus");
+    if (status) status.textContent = "الإعلانات غير مهيأة بعد. يلزم إضافة معرّف AdMob الحقيقي وبناء التطبيق؛ لن نمنح نقاطاً وهمية.";
+    return false;
   }
+  try {
+    await admob.prepareRewardVideoAd({ adId });
+    const result = await admob.showRewardVideoAd();
+    return Boolean(result?.type === "rewarded" || result?.reward || result?.isRewarded);
+  } catch (error) {
+    const status = el("adHomeStatus");
+    if (status) status.textContent = "تعذر عرض الإعلان حالياً. حاول لاحقاً.";
+    return false;
+  }
+}
 
-  return new Promise((resolve) => {
-    const modal = document.getElementById("adModal");
-    if (!modal) return resolve(true);
-    const countdown = document.getElementById("adCountdown");
-    const claimBtn = document.getElementById("adClaimBtn");
-    const cancelBtn = document.getElementById("adCancelBtn");
-    let left = 4;
-    claimBtn.disabled = true;
-    countdown.textContent = `يرجى الانتظار ${left} ثوانٍ...`;
-    modal.classList.remove("hidden-screen");
-
-    const timer = setInterval(() => {
-      left -= 1;
-      if (left > 0) countdown.textContent = `يرجى الانتظار ${left} ثوانٍ...`;
-      else {
-        clearInterval(timer);
-        countdown.textContent = "اكتمل الإعلان! افتح التلميح الإضافي.";
-        claimBtn.disabled = false;
-      }
-    }, 1000);
-
-    const done = (ok) => {
-      clearInterval(timer);
-      modal.classList.add("hidden-screen");
-      claimBtn.onclick = null;
-      cancelBtn.onclick = null;
-      resolve(ok);
-    };
-    claimBtn.onclick = () => done(true);
-    cancelBtn.onclick = () => done(false);
-  });
+function loadPlayerProfile() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PLAYER_PROFILE_KEY) || "{}");
+    playerProfile = { name: String(saved.name || "").slice(0, 16), sparks: Math.max(0, Number(saved.sparks) || 0), points: Math.max(0, Number(saved.points) || 0) };
+  } catch (_) { playerProfile = { name: "", sparks: 0, points: 0 }; }
+  if (el("playerNameInput")) el("playerNameInput").value = playerProfile.name;
+  updateWalletUI();
+}
+function savePlayerProfile() {
+  playerProfile.name = String(playerProfile.name || "").trim().slice(0, 16);
+  playerProfile.sparks = Math.max(0, Math.floor(Number(playerProfile.sparks) || 0));
+  try { localStorage.setItem(PLAYER_PROFILE_KEY, JSON.stringify(playerProfile)); } catch (_) {}
+  updateWalletUI();
+}
+function updateWalletUI() {
+  if (el("sparkBalance")) el("sparkBalance").textContent = String(playerProfile.sparks || 0);
+  if (el("careerPoints")) el("careerPoints").textContent = String(playerProfile.points || 0);
+}
+function setPlayerNameFromInput() {
+  const name = String(el("playerNameInput")?.value || "").trim().replace(/[<>]/g, "").slice(0, 16);
+  if (name.length < 2) { if (el("lobbyError")) el("lobbyError").textContent = "اكتب اسماً من حرفين على الأقل."; return false; }
+  playerProfile.name = name;
+  savePlayerProfile();
+  return true;
 }
 
 let wordBank = [];
@@ -282,8 +290,8 @@ const state = {
   mySeat: "teamA",
   isHost: false,
   roomStatus: "lobby",
-  p1Name: "الفريق 1",
-  p2Name: "الفريق 2",
+  p1Name: "اللاعب الأول",
+  p2Name: "اللاعب الثاني",
   p1Score: 0,
   p2Score: 0,
   totalRounds: 5,
@@ -305,6 +313,7 @@ const state = {
   roundMessage: "",
   roundWinner: null,
   matchFinished: false,
+  matchId: "",
   nextRoundTimeout: null,
   lastRenderedHints: 0
 };
@@ -551,6 +560,7 @@ function applyRoomSnapshot(room) {
     startBtn.textContent = bothJoined ? "🚀 بدء التحدي الآن" : "بانتظار دخول اللاعب الثاني...";
   }
 
+  if (room.matchId) state.matchId = room.matchId;
   if (room.status === "finished") {
     state.p1Score = Number(room.p1Score ?? state.p1Score);
     state.p2Score = Number(room.p2Score ?? state.p2Score);
@@ -654,11 +664,16 @@ function applyRoomSnapshot(room) {
   }
 }
 
-async function enterRoomLobby() {
+async function enterRoomLobby(createNew = false) {
   initAudio();
-  const roomCode = (el("roomCodeInput").value || "").trim().toUpperCase();
+  if (!setPlayerNameFromInput()) return;
+  let roomCode = (el("roomCodeInput").value || "").trim().toUpperCase();
+  if (createNew) {
+    roomCode = "CH" + Math.random().toString(36).slice(2, 7).toUpperCase();
+    el("roomCodeInput").value = roomCode;
+  }
   if (!roomCode) {
-    el("lobbyError").textContent = "أدخل رمز الغرفة أولاً.";
+    el("lobbyError").textContent = "أدخل رمز الغرفة التي تريد الانضمام إليها.";
     return;
   }
 
@@ -673,21 +688,28 @@ async function enterRoomLobby() {
 
   state.roomCode = roomCode;
   state.matchFinished = false;
-  state.p1Name = el("p1NameInput").value.trim() || "الفريق 1";
-  state.p2Name = el("p2NameInput").value.trim() || "الفريق 2";
+  state.p1Name = playerProfile.name;
+  state.p2Name = "بانتظار اللاعب";
 
   const existing = await ROOM_SYNC.fetchLatestRoom(roomCode);
   const isFinishedRoom = existing?.status === "finished";
-  const teamAfree = isFinishedRoom || !isMemberActive(existing?.members?.teamA);
-  const teamBfree = isFinishedRoom || !isMemberActive(existing?.members?.teamB);
-
-  if (!teamAfree && !teamBfree) {
-    el("lobbyError").textContent = "الغرفة ممتلئة حالياً (فريقان متصلان). جرّب رمزاً آخر.";
-    return;
+  if (createNew) {
+    if (existing && !isFinishedRoom) { el("lobbyError").textContent = "تعذر إنشاء رمز غرفة جديد. حاول مرة أخرى."; return; }
+    state.mySeat = "teamA";
+    state.isHost = true;
+  } else {
+    if (!existing || isFinishedRoom) {
+      el("lobbyError").textContent = "لم نعثر على غرفة نشطة بهذا الرمز. تأكد من الرمز أو أنشئ غرفة جديدة.";
+      return;
+    }
+    if (isMemberActive(existing?.members?.teamB)) {
+      el("lobbyError").textContent = "الغرفة ممتلئة بالفعل.";
+      return;
+    }
+    state.mySeat = "teamB";
+    state.isHost = false;
+    state.p1Name = existing?.members?.teamA?.name || "اللاعب الأول";
   }
-
-  state.mySeat = teamAfree ? "teamA" : "teamB";
-  state.isHost = state.mySeat === "teamA";
 
   if (state.isHost) {
     state.wordQueue = shuffleArray(pool).slice(0, Math.min(state.totalRounds, pool.length));
@@ -702,7 +724,7 @@ async function enterRoomLobby() {
   showScreen("waitingScreen");
 
   ROOM_SYNC.connect(roomCode, applyRoomSnapshot);
-  await ROOM_SYNC.joinSeat(roomCode, state.mySeat, state.isHost ? state.p1Name : state.p2Name, state.isHost);
+  await ROOM_SYNC.joinSeat(roomCode, state.mySeat, playerProfile.name, state.isHost);
 }
 
 async function hostStartMatch() {
@@ -720,6 +742,7 @@ async function hostStartMatch() {
   state.p2Score = 0;
   state.currentRound = 1;
   state.roundSeq += 1;
+  state.matchId = `${state.roomCode}_${Date.now()}`;
   state.activePlayer = null;
   state.lockedPlayers = { 1: false, 2: false };
   state.roundEnded = false;
@@ -729,6 +752,7 @@ async function hostStartMatch() {
 
   await ROOM_SYNC.sendPatch(state.roomCode, {
     status: "playing",
+    matchId: state.matchId,
     roundSeq: state.roundSeq,
     p1Name: state.p1Name,
     p2Name: state.p2Name,
@@ -921,6 +945,14 @@ function finishRound(winner, msg) {
 function endMatch() {
   if (state.matchFinished) return;
   state.matchFinished = true;
+  const matchKey = `chain_paid_match_${state.roomCode}_${state.matchId || state.roundSeq}`;
+  try {
+    if (!localStorage.getItem(matchKey)) {
+      playerProfile.points += state.mySeat === "teamA" ? Number(state.p1Score || 0) : Number(state.p2Score || 0);
+      savePlayerProfile();
+      localStorage.setItem(matchKey, "1");
+    }
+  } catch (_) {}
   clearTimers();
   ROOM_SYNC.stopPolling();
   sfx.win();
@@ -947,7 +979,14 @@ document.querySelectorAll(".round-choice").forEach(btn => {
   });
 });
 
-el("startGameBtn").addEventListener("click", enterRoomLobby);
+el("startGameBtn").addEventListener("click", () => enterRoomLobby(false));
+if (el("createRoomBtn")) el("createRoomBtn").addEventListener("click", () => enterRoomLobby(true));
+if (el("watchAdHomeBtn")) el("watchAdHomeBtn").addEventListener("click", async () => {
+  const btn = el("watchAdHomeBtn"); btn.disabled = true;
+  const rewarded = await showRewardedAd();
+  if (rewarded) { playerProfile.sparks += SPARK_REWARD_PER_AD; savePlayerProfile(); el("adHomeStatus").textContent = `تمت إضافة ${SPARK_REWARD_PER_AD} شرارة إلى رصيدك.`; }
+  btn.disabled = false;
+});
 
 if (el("copyInviteBtn")) {
   el("copyInviteBtn").addEventListener("click", async () => {
@@ -998,8 +1037,12 @@ el("p2BuzzerBtn").addEventListener("click", () => triggerBuzzer(2));
 if (el("extraHintBtn")) {
   el("extraHintBtn").addEventListener("click", async () => {
     if (state.extraHintUsed || !state.roundActive || state.roundEnded || !state.currentWordObj) return;
-    const ok = await showRewardedAd();
-    if (!ok) return;
+    if (playerProfile.sparks < EXTRA_HINT_COST) {
+      if (el("botStateText")) el("botStateText").textContent = `رصيدك غير كافٍ. تحتاج ${EXTRA_HINT_COST} شرارة.`;
+      return;
+    }
+    playerProfile.sparks -= EXTRA_HINT_COST;
+    savePlayerProfile();
     state.extraHintUsed = true;
     el("extraHintBtn").disabled = true;
     const w = state.currentWordObj.word.trim();
@@ -1064,4 +1107,5 @@ window.addEventListener("beforeunload", () => {
 });
 
 applyInviteFromUrl();
+loadPlayerProfile();
 loadBank().catch(err => { el("lobbyError").textContent = err.message; });
