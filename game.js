@@ -258,6 +258,7 @@ const state = {
   p2Score: 0,
   totalRounds: 5,
   currentRound: 0,
+  roundSeq: 0,
   wordQueue: [],
   currentWordObj: null,
   revealedHints: 0,
@@ -377,7 +378,9 @@ function renderRoundFeedback(winner, msg) {
   box.classList.remove("hidden-screen", "bg-emerald-500/15", "border-emerald-500/40", "bg-slate-800/80", "border-slate-600");
   box.classList.add(winner ? "bg-emerald-500/15" : "bg-slate-800/80", winner ? "border-emerald-500/40" : "border-slate-600");
   el("feedbackTitle").textContent = winner ? `🎉 ${msg}` : `⏱️ ${msg}`;
-  el("feedbackSub").textContent = "استعد للجولة التالية...";
+  el("feedbackSub").textContent = state.currentRound >= state.totalRounds
+    ? "انتهت جميع الجولات! جاري عرض النتيجة النهائية..."
+    : "استعد للجولة التالية...";
 }
 
 function resetRoundUIForNewRound() {
@@ -433,6 +436,7 @@ function openAnswerOverlayFor(playerNum) {
 
 function syncRoundState() {
   ROOM_SYNC.sendPatch(state.roomCode, {
+    roundSeq: state.roundSeq,
     p1Name: state.p1Name,
     p2Name: state.p2Name,
     p1Score: state.p1Score,
@@ -469,6 +473,10 @@ function applyRoomSnapshot(room) {
     startBtn.disabled = !bothJoined;
     startBtn.textContent = bothJoined ? "🚀 بدء التحدي الآن" : "بانتظار دخول اللاعب الثاني...";
   }
+
+  const incomingSeq = Number(room.roundSeq || 0);
+  if (incomingSeq && incomingSeq < state.roundSeq && room.status !== "finished") return;
+  if (incomingSeq > state.roundSeq) state.roundSeq = incomingSeq;
 
   if (room.status === "playing" && Array.isArray(room.wordQueue) && room.wordQueue.length) {
     state.wordQueue = room.wordQueue;
@@ -542,6 +550,14 @@ function applyRoomSnapshot(room) {
       el("hintTimerSeconds").textContent = "0ث";
       el("hintProgressBar").style.width = "0%";
       renderRoundFeedback(state.roundWinner, state.roundMessage);
+
+      if (
+        Number(state.currentRound || 0) >= Number(state.totalRounds || 0) &&
+        room.updatedAt &&
+        (Date.now() - Number(room.updatedAt)) > 6000
+      ) {
+        endMatch();
+      }
     }
   } else if (room.status === "finished") {
     state.p1Score = Number(room.p1Score ?? state.p1Score);
@@ -604,6 +620,7 @@ async function hostStartMatch() {
   state.p1Score = 0;
   state.p2Score = 0;
   state.currentRound = 1;
+  state.roundSeq += 1;
   state.activePlayer = null;
   state.lockedPlayers = { 1: false, 2: false };
   state.roundEnded = false;
@@ -613,6 +630,7 @@ async function hostStartMatch() {
 
   await ROOM_SYNC.sendPatch(state.roomCode, {
     status: "playing",
+    roundSeq: state.roundSeq,
     p1Name: state.p1Name,
     p2Name: state.p2Name,
     p1Score: 0,
@@ -729,15 +747,24 @@ function finishRound(winner, msg) {
   if (!state.isHost) return;
 
   if (state.currentRound >= state.totalRounds) {
-    ROOM_SYNC.sendPatch(state.roomCode, {
-      status: "finished",
-      p1Score: state.p1Score,
-      p2Score: state.p2Score,
-      activePlayer: null,
-      roundEnded: true,
-      roundMessage: msg,
-      roundWinner: winner
-    });
+    (async () => {
+      const latest = await ROOM_SYNC.fetchLatestRoom(state.roomCode).catch(() => null);
+      if (latest) {
+        state.p1Score = Number(latest.p1Score ?? state.p1Score);
+        state.p2Score = Number(latest.p2Score ?? state.p2Score);
+        updateScoresUI();
+      }
+      await ROOM_SYNC.sendPatch(state.roomCode, {
+        status: "finished",
+        roundSeq: state.roundSeq,
+        p1Score: state.p1Score,
+        p2Score: state.p2Score,
+        activePlayer: null,
+        roundEnded: true,
+        roundMessage: msg,
+        roundWinner: winner
+      });
+    })();
     state.nextRoundTimeout = setTimeout(endMatch, 2200);
     return;
   }
@@ -751,15 +778,30 @@ function finishRound(winner, msg) {
     }
 
     state.currentRound += 1;
+    state.roundSeq += 1;
     state.lockedPlayers = { 1: false, 2: false };
     state.activePlayer = null;
     state.roundEnded = false;
-    state.roundActive = true;
+    state.roundActive = false;
     state.hintTimeLeft = HINT_DURATION_MS;
 
     resetRoundUIForNewRound();
 
     await ROOM_SYNC.sendPatch(state.roomCode, {
+      roundSeq: state.roundSeq,
+      currentRound: state.currentRound,
+      revealedHints: 0,
+      activePlayer: null,
+      lockedPlayers: state.lockedPlayers,
+      roundEnded: false,
+      roundMessage: "",
+      roundWinner: null
+    });
+
+    await new Promise(r => setTimeout(r, 600));
+    state.roundActive = true;
+    await ROOM_SYNC.sendPatch(state.roomCode, {
+      roundSeq: state.roundSeq,
       p1Name: state.p1Name,
       p2Name: state.p2Name,
       p1Score: state.p1Score,
