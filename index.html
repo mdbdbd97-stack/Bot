@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>🎯 تحدي الكلمة — أونلاين فريقين</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="lobby-screen" class="screen active">
+  <h1>🎯 تحدي الكلمة</h1>
+  <p class="subtitle">تحدي فريقين أونلاين • بنك أسئلة منفصل • الاحتمال 4 بإعلان</p>
+
+  <div class="form-group">
+    <label for="room-code">رمز الغرفة:</label>
+    <input type="text" id="room-code" value="TEAM77" maxlength="12" autocomplete="off">
+  </div>
+
+  <div class="form-group">
+    <label for="team-select">اختر فريقك:</label>
+    <select id="team-select">
+      <option value="teamA">🔵 الفريق الأول (A)</option>
+      <option value="teamB">🔴 الفريق الثاني (B)</option>
+    </select>
+  </div>
+
+  <div class="form-group">
+    <label for="category-select">الفئة:</label>
+    <select id="category-select">
+      <option value="مختلط">🎲 مختلط</option>
+      <option value="حيوانات">🐾 حيوانات</option>
+      <option value="جماد وأدوات">📦 جماد وأدوات</option>
+      <option value="طعام">🍕 طعام</option>
+      <option value="أماكن">🏠 أماكن</option>
+    </select>
+  </div>
+
+  <div class="form-group">
+    <label for="difficulty-select">المستوى:</label>
+    <select id="difficulty-select">
+      <option value="سهل">🟢 سهل</option>
+      <option value="متوسط" selected>🟡 متوسط</option>
+      <option value="صعب">🔴 صعب</option>
+    </select>
+  </div>
+
+  <button id="join-btn" class="btn-primary">دخول الغرفة 🚀</button>
+  <p id="lobby-status" class="status-text"></p>
+</div>
+
+<div id="game-screen" class="screen">
+  <div class="room-bar">
+    <span>غرفة: <strong id="active-room">—</strong></span>
+    <span>فريقك: <strong id="active-team">—</strong></span>
+    <span>سؤال <strong id="q-index">1</strong> / <strong id="q-total">1</strong></span>
+  </div>
+
+  <div class="scoreboard">
+    <div class="team-box team-a">
+      <span>الفريق الأول (A)</span>
+      <strong id="score-a">0</strong>
+    </div>
+    <div class="team-box team-b">
+      <span>الفريق الثاني (B)</span>
+      <strong id="score-b">0</strong>
+    </div>
+  </div>
+
+  <div class="hints-card">
+    <h2>💡 التلميحات</h2>
+    <ul id="hints-list"></ul>
+  </div>
+
+  <div class="buzzer-row">
+    <button id="buzz-a" class="buzzer buzz-a">🔔 جرس الفريق A</button>
+    <button id="buzz-b" class="buzzer buzz-b">🔔 جرس الفريق B</button>
+  </div>
+
+  <div id="options-box" class="options-grid"></div>
+
+  <div class="actions-row">
+    <button id="next-q-btn" class="btn-secondary">⏭️ السؤال التالي</button>
+  </div>
+
+  <div id="feedback" class="feedback"></div>
+</div>
+
+<!-- نافذة محاكاة إعلان مكافأة (تُستبدل بـ AdMob Rewarded في التطبيق) -->
+<div id="ad-modal" class="modal hidden">
+  <div class="modal-card">
+    <h3>📺 إعلان مكافأة لفتح الاحتمال 4</h3>
+    <p id="ad-countdown">يرجى الانتظار 4 ثوانٍ...</p>
+    <button id="ad-claim-btn" class="btn-primary" disabled>استلام المكافأة وفتح الخيار 4</button>
+    <button id="ad-cancel-btn" class="btn-secondary">إلغاء</button>
+  </div>
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>
