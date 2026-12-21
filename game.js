@@ -268,6 +268,20 @@ function shuffleArray(arr) {
   }
   return c;
 }
+function applyInviteFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const invitedRoom = (params.get("room") || "").trim().toUpperCase();
+  if (invitedRoom && el("roomCodeInput")) {
+    el("roomCodeInput").value = invitedRoom.slice(0, 12);
+    el("lobbyError").textContent = `تم تعبئة رمز الغرفة ${invitedRoom} من الرابط — اضغط دخول الغرفة.`;
+  }
+}
+
+function getInviteLink(roomCode) {
+  const url = new URL(window.location.href);
+  url.searchParams.set("room", roomCode);
+  return url.toString();
+}
 
 async function loadBank() {
   const res = await fetch(QUESTIONS_URL, { cache: "no-store" });
