@@ -3,6 +3,7 @@ const HINT_DURATION_MS = 40000;
 const ANSWER_DURATION_MS = 10000;
 const HINT_POINTS = [50, 30, 15];
 const PRESENCE_TTL_MS = 45000;
+const ROOM_CLEANUP_DELAY_MS = 6000;
 
 const FIREBASE_DB_URL = "https://botq-1e13f-default-rtdb.asia-southeast1.firebasedatabase.app";
 
@@ -12,6 +13,7 @@ const ROOM_SYNC = {
   channel: null,
   heartbeatTimer: null,
   pollTimer: null,
+  cleanupTimer: null,
   lastRemoteTs: 0,
 
   startPolling(roomCode, onRoomUpdate) {
@@ -66,23 +68,28 @@ const ROOM_SYNC = {
       const safeRoom = encodeURIComponent(roomCode);
       if (isHostInit) {
         await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}.json`, {
-          method: "PATCH",
+          method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             roomCode,
             hostId: clientId,
             status: "waiting",
-            updatedAt: now
+            roundSeq: 0,
+            updatedAt: now,
+            members: {
+              [seat]: seatData
+            }
           })
         }).catch(() => {});
+      } else {
+        await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${seat}.json`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(seatData)
+        }).catch(() => {
+          if (el("inviteStatusText")) el("inviteStatusText").textContent = "فشل تسجيل المقعد";
+        });
       }
-      await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${seat}.json`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(seatData)
-      }).catch(() => {
-        if (el("inviteStatusText")) el("inviteStatusText").textContent = "فشل تسجيل المقعد";
-      });
     }
 
     const pushHeartbeat = async () => {
@@ -138,7 +145,7 @@ const ROOM_SYNC = {
   async leaveSeat(roomCode, seat) {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
-    if (FIREBASE_DB_URL) {
+    if (FIREBASE_DB_URL && roomCode && seat) {
       const safeRoom = encodeURIComponent(roomCode);
       await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${seat}.json`, {
         method: "DELETE"
@@ -146,9 +153,27 @@ const ROOM_SYNC = {
     }
   },
 
+  async deleteRoom(roomCode) {
+    clearTimeout(this.cleanupTimer);
+    this.cleanupTimer = null;
+    if (!FIREBASE_DB_URL || !roomCode) return;
+    await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`, {
+      method: "DELETE"
+    }).catch(() => {});
+  },
+
+  scheduleRoomCleanup(roomCode, delayMs = ROOM_CLEANUP_DELAY_MS) {
+    clearTimeout(this.cleanupTimer);
+    this.cleanupTimer = setTimeout(() => {
+      this.deleteRoom(roomCode);
+    }, delayMs);
+  },
+
   disconnect() {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
+    clearTimeout(this.cleanupTimer);
+    this.cleanupTimer = null;
     this.stopPolling();
     if (this.channel) { this.channel.close(); this.channel = null; }
   }
@@ -273,6 +298,7 @@ const state = {
   roundEnded: false,
   roundMessage: "",
   roundWinner: null,
+  matchFinished: false,
   nextRoundTimeout: null,
   lastRenderedHints: 0
 };
@@ -454,7 +480,7 @@ function syncRoundState() {
 }
 
 function applyRoomSnapshot(room) {
-  if (!room) return;
+  if (!room || state.matchFinished) return;
   const members = room.members || {};
   const aActive = isMemberActive(members.teamA);
   const bActive = isMemberActive(members.teamB);
@@ -474,8 +500,18 @@ function applyRoomSnapshot(room) {
     startBtn.textContent = bothJoined ? "🚀 بدء التحدي الآن" : "بانتظار دخول اللاعب الثاني...";
   }
 
+  if (room.status === "finished") {
+    state.p1Score = Number(room.p1Score ?? state.p1Score);
+    state.p2Score = Number(room.p2Score ?? state.p2Score);
+    endMatch();
+    return;
+  }
+
   const incomingSeq = Number(room.roundSeq || 0);
-  if (incomingSeq && incomingSeq < state.roundSeq && room.status !== "finished") return;
+  const incomingRound = Number(room.currentRound || 0);
+  if (incomingSeq && incomingSeq < state.roundSeq && incomingRound <= state.currentRound) {
+    return;
+  }
   if (incomingSeq > state.roundSeq) state.roundSeq = incomingSeq;
 
   if (room.status === "playing" && Array.isArray(room.wordQueue) && room.wordQueue.length) {
@@ -517,7 +553,7 @@ function applyRoomSnapshot(room) {
     state.roundWinner = room.roundWinner ?? null;
 
     const targetHints = Number(room.revealedHints || 0);
-    if (state.currentWordObj && targetHints > state.lastRenderedHints) {
+    if (state.currentWordObj && Array.isArray(state.currentWordObj.hints) && targetHints > state.lastRenderedHints) {
       for (let i = state.lastRenderedHints; i < targetHints; i++) {
         renderHintCard(i, state.currentWordObj.hints[i]);
       }
@@ -559,10 +595,6 @@ function applyRoomSnapshot(room) {
         endMatch();
       }
     }
-  } else if (room.status === "finished") {
-    state.p1Score = Number(room.p1Score ?? state.p1Score);
-    state.p2Score = Number(room.p2Score ?? state.p2Score);
-    endMatch();
   }
 }
 
@@ -583,12 +615,14 @@ async function enterRoomLobby() {
   el("lobbyError").textContent = "";
 
   state.roomCode = roomCode;
+  state.matchFinished = false;
   state.p1Name = el("p1NameInput").value.trim() || "الفريق 1";
   state.p2Name = el("p2NameInput").value.trim() || "الفريق 2";
 
   const existing = await ROOM_SYNC.fetchLatestRoom(roomCode);
-  const teamAfree = !isMemberActive(existing?.members?.teamA);
-  const teamBfree = !isMemberActive(existing?.members?.teamB);
+  const isFinishedRoom = existing?.status === "finished";
+  const teamAfree = isFinishedRoom || !isMemberActive(existing?.members?.teamA);
+  const teamBfree = isFinishedRoom || !isMemberActive(existing?.members?.teamB);
 
   if (!teamAfree && !teamBfree) {
     el("lobbyError").textContent = "الغرفة ممتلئة حالياً (فريقان متصلان). جرّب رمزاً آخر.";
@@ -617,6 +651,7 @@ async function enterRoomLobby() {
 async function hostStartMatch() {
   if (!state.isHost) return;
   clearTimers();
+  state.matchFinished = false;
   state.p1Score = 0;
   state.p2Score = 0;
   state.currentRound = 1;
@@ -693,6 +728,7 @@ async function triggerBuzzer(playerNum) {
   updateBuzzersUI();
 
   await ROOM_SYNC.sendPatch(state.roomCode, {
+    roundSeq: state.roundSeq,
     activePlayer: myNum,
     answerStartedAt: Date.now()
   });
@@ -714,6 +750,7 @@ function handleWrong(playerNum, msg) {
     : `${msg} (${playerNum === 1 ? state.p1Name : state.p2Name})`;
 
   ROOM_SYNC.sendPatch(state.roomCode, {
+    roundSeq: state.roundSeq,
     lockedPlayers: state.lockedPlayers,
     activePlayer: null,
     roundEnded: bothLocked,
@@ -764,6 +801,7 @@ function finishRound(winner, msg) {
         roundMessage: msg,
         roundWinner: winner
       });
+      ROOM_SYNC.scheduleRoomCleanup(state.roomCode, ROOM_CLEANUP_DELAY_MS);
     })();
     state.nextRoundTimeout = setTimeout(endMatch, 2200);
     return;
@@ -777,36 +815,27 @@ function finishRound(winner, msg) {
       updateScoresUI();
     }
 
-    state.currentRound += 1;
-    state.roundSeq += 1;
+    const nextRoundNum = state.currentRound + 1;
+    const nextSeq = Math.max(state.roundSeq, Number(latest?.roundSeq || 0)) + 1;
+
+    state.currentRound = nextRoundNum;
+    state.roundSeq = nextSeq;
     state.lockedPlayers = { 1: false, 2: false };
     state.activePlayer = null;
     state.roundEnded = false;
-    state.roundActive = false;
+    state.roundActive = true;
     state.hintTimeLeft = HINT_DURATION_MS;
 
     resetRoundUIForNewRound();
 
     await ROOM_SYNC.sendPatch(state.roomCode, {
-      roundSeq: state.roundSeq,
-      currentRound: state.currentRound,
-      revealedHints: 0,
-      activePlayer: null,
-      lockedPlayers: state.lockedPlayers,
-      roundEnded: false,
-      roundMessage: "",
-      roundWinner: null
-    });
-
-    await new Promise(r => setTimeout(r, 600));
-    state.roundActive = true;
-    await ROOM_SYNC.sendPatch(state.roomCode, {
-      roundSeq: state.roundSeq,
+      status: "playing",
+      roundSeq: nextSeq,
       p1Name: state.p1Name,
       p2Name: state.p2Name,
       p1Score: state.p1Score,
       p2Score: state.p2Score,
-      currentRound: state.currentRound,
+      currentRound: nextRoundNum,
       totalRounds: state.totalRounds,
       wordQueue: state.wordQueue,
       revealedHints: 1,
@@ -822,7 +851,12 @@ function finishRound(winner, msg) {
 }
 
 function endMatch() {
-  clearTimers(); sfx.win(); showScreen("resultScreen");
+  if (state.matchFinished) return;
+  state.matchFinished = true;
+  clearTimers();
+  ROOM_SYNC.stopPolling();
+  sfx.win();
+  showScreen("resultScreen");
   el("finalP1Score").textContent = state.p1Score;
   el("finalP2Score").textContent = state.p2Score;
   if (state.p1Score > state.p2Score) el("winnerTitle").textContent = `الفائز: ${state.p1Name}!`;
@@ -864,18 +898,29 @@ if (el("hostStartMatchBtn")) el("hostStartMatchBtn").addEventListener("click", h
 if (el("leaveRoomBtn")) {
   el("leaveRoomBtn").addEventListener("click", async () => {
     clearTimers();
-    await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
+    if (state.isHost) await ROOM_SYNC.deleteRoom(state.roomCode);
+    else await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
     ROOM_SYNC.disconnect();
+    state.matchFinished = false;
     showScreen("startScreen");
   });
 }
 
-el("playAgainBtn").addEventListener("click", hostStartMatch);
+el("playAgainBtn").addEventListener("click", async () => {
+  state.matchFinished = false;
+  if (state.isHost) {
+    await hostStartMatch();
+  } else {
+    showScreen("startScreen");
+  }
+});
 
 el("changeNamesBtn").addEventListener("click", async () => {
   clearTimers();
-  await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
+  if (state.isHost) await ROOM_SYNC.deleteRoom(state.roomCode);
+  else await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
   ROOM_SYNC.disconnect();
+  state.matchFinished = false;
   showScreen("startScreen");
 });
 
@@ -909,6 +954,7 @@ el("answerForm").addEventListener("submit", (e) => {
     sfx.correct();
     const winMsg = `إجابة صحيحة من ${p === 1 ? state.p1Name : state.p2Name}! (+${pts})`;
     ROOM_SYNC.sendPatch(state.roomCode, {
+      roundSeq: state.roundSeq,
       p1Score: state.p1Score,
       p2Score: state.p2Score,
       activePlayer: null,
@@ -942,7 +988,11 @@ document.addEventListener("visibilitychange", async () => {
 });
 
 window.addEventListener("beforeunload", () => {
-  ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
+  if (state.isHost && state.matchFinished) {
+    ROOM_SYNC.deleteRoom(state.roomCode);
+  } else {
+    ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
+  }
 });
 
 applyInviteFromUrl();
