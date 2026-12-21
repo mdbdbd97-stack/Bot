@@ -1,18 +1,20 @@
 const QUESTIONS_URL = "./data/questions.json";
-const HINT_DURATION_MS = 40000; // 40 ثانية بين كل تلميح
+const HINT_DURATION_MS = 40000;
 const ANSWER_DURATION_MS = 10000;
 const HINT_POINTS = [50, 30, 15];
+const PRESENCE_TTL_MS = 15000;
 
-// رابط قاعدة بيانات Firebase Realtime Database (بدون / في النهاية)
 const FIREBASE_DB_URL = "https://botq-1e13f-default-rtdb.asia-southeast1.firebasedatabase.app";
 
-// محول مزامنة الغرفة (Firebase Realtime Database مع احتياط BroadcastChannel)
+const clientId = "c_" + Math.random().toString(36).slice(2, 10);
+
 const ROOM_SYNC = {
   channel: null,
   source: null,
+  heartbeatTimer: null,
   lastRemoteTs: 0,
 
-  connect(roomCode, onState) {
+  connect(roomCode, onRoomUpdate) {
     this.disconnect();
     const safeRoom = encodeURIComponent(roomCode);
 
@@ -24,99 +26,105 @@ const ROOM_SYNC = {
         if (!raw || raw === "null") return;
         try {
           const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-          if (!data || !data.updatedAt || data.updatedAt <= this.lastRemoteTs) return;
-          this.lastRemoteTs = data.updatedAt;
-          onState(data);
+          if (!data) return;
+          onRoomUpdate(data);
         } catch (_) {}
       };
 
       this.source.addEventListener("put", (e) => {
-        try {
-          const parsed = JSON.parse(e.data);
-          handlePayload(parsed?.data);
-        } catch (_) {}
+        try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
       });
-
       this.source.addEventListener("patch", (e) => {
-        try {
-          const parsed = JSON.parse(e.data);
-          handlePayload(parsed?.data);
-        } catch (_) {}
+        try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
       });
     } else {
       this.channel = new BroadcastChannel(`bot_challenge_${roomCode}`);
       this.channel.onmessage = (e) => {
-        if (e.data?.type === "SYNC" && e.data.state) onState(e.data.state);
+        if (e.data?.type === "ROOM_UPDATE" && e.data.room) onRoomUpdate(e.data.room);
       };
     }
   },
 
-  async send(roomCode, stateObj) {
-    const payload = { ...stateObj, updatedAt: Date.now() };
+  async joinSeat(roomCode, seat, name, isHostInit) {
+    const now = Date.now();
+    const seatData = { clientId, name, joinedAt: now, lastSeen: now };
+
+    if (FIREBASE_DB_URL) {
+      const safeRoom = encodeURIComponent(roomCode);
+      if (isHostInit) {
+        await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}.json`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            roomCode,
+            hostId: clientId,
+            status: "waiting",
+            updatedAt: now
+          })
+        }).catch(() => {});
+      }
+      await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${seat}.json`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(seatData)
+      }).catch(() => {});
+    }
+
+    const pushHeartbeat = async () => {
+      const ts = Date.now();
+      if (FIREBASE_DB_URL) {
+        const safeRoom = encodeURIComponent(roomCode);
+        await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${seat}/lastSeen.json`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(ts)
+        }).catch(() => {});
+      } else if (this.channel) {
+        this.channel.postMessage({ type: "HEARTBEAT", seat, seatData: { ...seatData, lastSeen: ts } });
+      }
+    };
+
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(pushHeartbeat, 5000);
+    if (this.channel) {
+      this.channel.postMessage({ type: "JOIN", seat, seatData });
+    }
+  },
+
+  async sendPatch(roomCode, patchObj) {
+    const payload = { ...patchObj, updatedAt: Date.now() };
     this.lastRemoteTs = payload.updatedAt;
 
     if (FIREBASE_DB_URL) {
       const safeRoom = encodeURIComponent(roomCode);
       await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}.json`, {
-        method: "PUT",
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       }).catch(() => {});
     } else if (this.channel) {
-      this.channel.postMessage({ type: "SYNC", state: payload });
+      this.channel.postMessage({ type: "ROOM_UPDATE", room: payload });
+    }
+  },
+
+  async leaveSeat(roomCode, seat) {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    if (FIREBASE_DB_URL) {
+      const safeRoom = encodeURIComponent(roomCode);
+      await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${seat}.json`, {
+        method: "DELETE"
+      }).catch(() => {});
     }
   },
 
   disconnect() {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
     if (this.source) { this.source.close(); this.source = null; }
     if (this.channel) { this.channel.close(); this.channel = null; }
   }
 };
-
-async function showRewardedAd() {
-  if (window.Capacitor?.Plugins?.AdMob) {
-    try {
-      await window.Capacitor.Plugins.AdMob.prepareRewardVideoAd({
-        adId: "ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY"
-      });
-      const res = await window.Capacitor.Plugins.AdMob.showRewardVideoAd();
-      return Boolean(res?.type || res);
-    } catch (_) {
-      return false;
-    }
-  }
-
-  return new Promise((resolve) => {
-    const modal = document.getElementById("adModal");
-    const countdown = document.getElementById("adCountdown");
-    const claimBtn = document.getElementById("adClaimBtn");
-    const cancelBtn = document.getElementById("adCancelBtn");
-    let left = 4;
-    claimBtn.disabled = true;
-    countdown.textContent = `يرجى الانتظار ${left} ثوانٍ...`;
-    modal.classList.remove("hidden-screen");
-
-    const timer = setInterval(() => {
-      left -= 1;
-      if (left > 0) countdown.textContent = `يرجى الانتظار ${left} ثوانٍ...`;
-      else {
-        clearInterval(timer);
-        countdown.textContent = "اكتمل الإعلان! افتح التلميح الإضافي.";
-        claimBtn.disabled = false;
-      }
-    }, 1000);
-
-    const done = (ok) => {
-      clearInterval(timer);
-      modal.classList.add("hidden-screen");
-      claimBtn.onclick = null;
-      cancelBtn.onclick = null;
-      resolve(ok);
-    };
-    claimBtn.onclick = () => done(true);
-    cancelBtn.onclick = () => done(false);
-  });
-}
 
 let wordBank = [];
 let soundEnabled = true;
@@ -167,21 +175,37 @@ function isCorrectGuess(input, item) {
 
 const state = {
   roomCode: "TEAM77",
-  p1Name: "الفريق 1", p2Name: "الفريق 2",
-  p1Score: 0, p2Score: 0,
-  totalRounds: 5, currentRound: 0,
-  wordQueue: [], currentWordObj: null,
-  revealedHints: 0, extraHintUsed: false,
-  hintTimeLeft: HINT_DURATION_MS, hintInterval: null,
-  answerTimeLeft: ANSWER_DURATION_MS, answerInterval: null,
-  activePlayer: null, lockedPlayers: { 1: false, 2: false },
-  roundActive: false, roundEnded: false, nextRoundTimeout: null
+  mySeat: "teamA",
+  isHost: false,
+  roomStatus: "lobby",
+  p1Name: "الفريق 1",
+  p2Name: "الفريق 2",
+  p1Score: 0,
+  p2Score: 0,
+  totalRounds: 5,
+  currentRound: 0,
+  wordQueue: [],
+  currentWordObj: null,
+  revealedHints: 0,
+  extraHintUsed: false,
+  hintTimeLeft: HINT_DURATION_MS,
+  hintInterval: null,
+  answerTimeLeft: ANSWER_DURATION_MS,
+  answerInterval: null,
+  activePlayer: null,
+  lockedPlayers: { 1: false, 2: false },
+  roundActive: false,
+  roundEnded: false,
+  nextRoundTimeout: null,
+  lastRenderedHints: 0
 };
 
 const el = (id) => document.getElementById(id);
 const showScreen = (s) => {
-  ["startScreen", "gameScreen", "resultScreen"].forEach(id => el(id).classList.add("hidden-screen"));
-  el(s).classList.remove("hidden-screen");
+  ["startScreen", "waitingScreen", "gameScreen", "resultScreen"].forEach(id => {
+    if (el(id)) el(id).classList.add("hidden-screen");
+  });
+  if (el(s)) el(s).classList.remove("hidden-screen");
 };
 
 function clearTimers() {
@@ -213,6 +237,10 @@ async function loadBank() {
   });
 }
 
+function isMemberActive(member) {
+  return Boolean(member && member.lastSeen && (Date.now() - member.lastSeen) < PRESENCE_TTL_MS);
+}
+
 function updateScoresUI() {
   el("p1Score").textContent = state.p1Score;
   el("p2Score").textContent = state.p2Score;
@@ -224,23 +252,6 @@ function updateBuzzersUI() {
   el("p2BuzzerBtn").disabled = !canBuzz || state.lockedPlayers[2];
   el("p1StatusBadge").textContent = state.lockedPlayers[1] ? "🔒 مقفل" : "";
   el("p2StatusBadge").textContent = state.lockedPlayers[2] ? "🔒 مقفل" : "";
-}
-
-function syncSnapshot() {
-  ROOM_SYNC.send(state.roomCode, {
-    roomCode: state.roomCode,
-    p1Name: state.p1Name,
-    p2Name: state.p2Name,
-    p1Score: state.p1Score,
-    p2Score: state.p2Score,
-    currentRound: state.currentRound,
-    totalRounds: state.totalRounds,
-    category: state.currentWordObj?.category || "",
-    revealedHints: state.revealedHints,
-    hints: (state.currentWordObj?.hints || []).slice(0, state.revealedHints),
-    lockedPlayers: state.lockedPlayers,
-    roundEnded: state.roundEnded
-  });
 }
 
 function renderHintCard(idx, text, extra = false) {
@@ -255,91 +266,169 @@ function renderHintCard(idx, text, extra = false) {
   el("hintsContainer").appendChild(card);
 }
 
-function applyRemoteState(remote) {
-  if (!remote) return;
-  state.p1Name = remote.p1Name || state.p1Name;
-  state.p2Name = remote.p2Name || state.p2Name;
-  state.p1Score = Number(remote.p1Score ?? state.p1Score);
-  state.p2Score = Number(remote.p2Score ?? state.p2Score);
-  state.currentRound = Number(remote.currentRound ?? state.currentRound);
-  state.totalRounds = Number(remote.totalRounds ?? state.totalRounds);
-  state.lockedPlayers = remote.lockedPlayers || state.lockedPlayers;
-  state.roundEnded = Boolean(remote.roundEnded);
+function syncRoundState() {
+  ROOM_SYNC.sendPatch(state.roomCode, {
+    p1Name: state.p1Name,
+    p2Name: state.p2Name,
+    p1Score: state.p1Score,
+    p2Score: state.p2Score,
+    currentRound: state.currentRound,
+    totalRounds: state.totalRounds,
+    wordQueue: state.wordQueue,
+    revealedHints: state.revealedHints,
+    lockedPlayers: state.lockedPlayers,
+    roundEnded: state.roundEnded
+  });
+}
 
+function applyRoomSnapshot(room) {
+  if (!room) return;
+  const members = room.members || {};
+  const aActive = isMemberActive(members.teamA);
+  const bActive = isMemberActive(members.teamB);
+  const bothJoined = aActive && bActive;
+
+  state.p1Name = members.teamA?.name || room.p1Name || state.p1Name;
+  state.p2Name = members.teamB?.name || room.p2Name || state.p2Name;
   ["p1DisplayName", "p1BuzzerName", "finalP1Name"].forEach(id => el(id).textContent = state.p1Name);
   ["p2DisplayName", "p2BuzzerName", "finalP2Name"].forEach(id => el(id).textContent = state.p2Name);
-  el("activeRoomLabel").textContent = remote.roomCode || state.roomCode;
-  el("currentRoundText").textContent = Math.max(1, state.currentRound);
-  el("totalRoundsText").textContent = state.totalRounds;
-  if (remote.category) el("categoryBadge").textContent = remote.category;
-  updateScoresUI();
-  updateBuzzersUI();
 
-  if (Array.isArray(remote.hints) && remote.hints.length > state.revealedHints) {
-    for (let i = state.revealedHints; i < remote.hints.length; i++) {
-      renderHintCard(i, remote.hints[i]);
+  if (el("slotAStatus")) el("slotAStatus").textContent = aActive ? `متصل (${state.p1Name})` : "بانتظار الدخول...";
+  if (el("slotBStatus")) el("slotBStatus").textContent = bActive ? `متصل (${state.p2Name})` : "بانتظار الدخول...";
+
+  const startBtn = el("hostStartMatchBtn");
+  if (startBtn) {
+    startBtn.disabled = !bothJoined;
+    startBtn.textContent = bothJoined ? "🚀 بدء التحدي الآن" : "بانتظار دخول اللاعب الثاني...";
+  }
+
+  if (room.status === "playing" && Array.isArray(room.wordQueue) && room.wordQueue.length) {
+    state.wordQueue = room.wordQueue;
+    state.totalRounds = room.wordQueue.length;
+    state.p1Score = Number(room.p1Score ?? state.p1Score);
+    state.p2Score = Number(room.p2Score ?? state.p2Score);
+    state.lockedPlayers = room.lockedPlayers || state.lockedPlayers;
+    state.roundEnded = Boolean(room.roundEnded);
+    updateScoresUI();
+    updateBuzzersUI();
+
+    showScreen("gameScreen");
+    el("activeRoomLabel").textContent = state.roomCode;
+    el("totalRoundsText").textContent = state.totalRounds;
+
+    const roundChanged = room.currentRound !== state.currentRound;
+    state.currentRound = Number(room.currentRound || 1);
+    state.currentWordObj = state.wordQueue[state.currentRound - 1];
+    el("currentRoundText").textContent = state.currentRound;
+    el("categoryBadge").textContent = state.currentWordObj?.category || "عام";
+
+    if (roundChanged) {
+      el("hintsContainer").innerHTML = "";
+      state.lastRenderedHints = 0;
+      state.revealedHints = 0;
+      state.extraHintUsed = false;
+      state.roundActive = true;
+      el("roundFeedbackBox").classList.add("hidden-screen");
+      el("answerOverlay").classList.add("hidden-screen");
+      el("extraHintBtn").disabled = false;
+      if (!state.isHost) {
+        state.hintTimeLeft = HINT_DURATION_MS;
+        startHintTimer();
+      }
     }
-    state.revealedHints = remote.hints.length;
-    el("currentPointsValue").textContent = HINT_POINTS[Math.min(2, state.revealedHints - 1)];
-    el("botStateText").textContent = `يعرض التلميح ${state.revealedHints} من 3`;
+
+    const targetHints = Number(room.revealedHints || 0);
+    if (state.currentWordObj && targetHints > state.lastRenderedHints) {
+      for (let i = state.lastRenderedHints; i < targetHints; i++) {
+        renderHintCard(i, state.currentWordObj.hints[i]);
+      }
+      state.lastRenderedHints = targetHints;
+      state.revealedHints = targetHints;
+      el("currentPointsValue").textContent = HINT_POINTS[Math.min(2, targetHints - 1)];
+      el("botStateText").textContent = `يعرض التلميح ${targetHints} من 3`;
+      sfx.hint();
+    }
+  } else if (room.status === "finished") {
+    state.p1Score = Number(room.p1Score ?? state.p1Score);
+    state.p2Score = Number(room.p2Score ?? state.p2Score);
+    endMatch();
   }
 }
 
-function startNewMatch() {
-  initAudio(); clearTimers();
-  state.roomCode = (el("roomCodeInput").value || "TEAM77").trim().toUpperCase();
-  state.p1Name = el("p1NameInput").value.trim() || "الفريق 1";
-  state.p2Name = el("p2NameInput").value.trim() || "الفريق 2";
-  state.p1Score = 0; state.p2Score = 0; state.currentRound = 0;
+async function enterRoomLobby() {
+  initAudio();
+  const roomCode = (el("roomCodeInput").value || "").trim().toUpperCase();
+  if (!roomCode) {
+    el("lobbyError").textContent = "أدخل رمز الغرفة أولاً.";
+    return;
+  }
 
   const cat = el("categorySelect").value;
   const pool = cat === "مختلط" ? wordBank : wordBank.filter(w => w.category === cat);
-  if (!pool.length) { el("lobbyError").textContent = "لا توجد أسئلة في هذا التصنيف."; return; }
+  if (!pool.length) {
+    el("lobbyError").textContent = "لا توجد أسئلة في هذا التصنيف.";
+    return;
+  }
   el("lobbyError").textContent = "";
 
+  state.roomCode = roomCode;
+  state.p1Name = el("p1NameInput").value.trim() || "الفريق 1";
+  state.p2Name = el("p2NameInput").value.trim() || "الفريق 2";
   state.wordQueue = shuffleArray(pool).slice(0, Math.min(state.totalRounds, pool.length));
   state.totalRounds = state.wordQueue.length;
 
-  ["p1DisplayName", "p1BuzzerName", "finalP1Name"].forEach(id => el(id).textContent = state.p1Name);
-  ["p2DisplayName", "p2BuzzerName", "finalP2Name"].forEach(id => el(id).textContent = state.p2Name);
-  el("activeRoomLabel").textContent = state.roomCode;
-  el("totalRoundsText").textContent = state.totalRounds;
-  updateScoresUI();
+  // فحص سريع لحالة الغرفة قبل تحديد المقعد
+  let existing = null;
+  if (FIREBASE_DB_URL) {
+    const res = await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`).catch(() => null);
+    if (res?.ok) existing = await res.json().catch(() => null);
+  }
 
-  ROOM_SYNC.connect(state.roomCode, applyRemoteState);
+  const teamAfree = !isMemberActive(existing?.members?.teamA);
+  const teamBfree = !isMemberActive(existing?.members?.teamB);
 
-  showScreen("gameScreen");
-  startNextRound();
+  if (!teamAfree && !teamBfree) {
+    el("lobbyError").textContent = "الغرفة ممتلئة حالياً (فريقان متصلان). جرّب رمزاً آخر.";
+    return;
+  }
+
+  state.mySeat = teamAfree ? "teamA" : "teamB";
+  state.isHost = state.mySeat === "teamA";
+
+  if (el("waitRoomCode")) el("waitRoomCode").textContent = roomCode;
+  showScreen("waitingScreen");
+
+  ROOM_SYNC.connect(roomCode, applyRoomSnapshot);
+  await ROOM_SYNC.joinSeat(roomCode, state.mySeat, state.isHost ? state.p1Name : state.p2Name, state.isHost);
 }
 
-function startNextRound() {
+async function hostStartMatch() {
+  if (!state.isHost) return;
   clearTimers();
-  state.currentRound++;
-  if (state.currentRound > state.totalRounds) { endMatch(); return; }
-
-  state.currentWordObj = state.wordQueue[state.currentRound - 1];
-  state.revealedHints = 0; state.extraHintUsed = false;
+  state.p1Score = 0;
+  state.p2Score = 0;
+  state.currentRound = 1;
+  state.revealedHints = 0;
+  state.lastRenderedHints = 0;
   state.lockedPlayers = { 1: false, 2: false };
-  state.activePlayer = null; state.roundActive = true; state.roundEnded = false;
+  state.roundEnded = false;
+  state.roundActive = true;
 
-  el("currentRoundText").textContent = state.currentRound;
-  el("categoryBadge").textContent = state.currentWordObj.category || "عام";
-  el("hintsContainer").innerHTML = "";
-  el("roundFeedbackBox").classList.add("hidden-screen");
-  el("answerOverlay").classList.add("hidden-screen");
-  el("extraHintBtn").disabled = false;
-  updateBuzzersUI();
-  revealNextHint();
-}
+  await ROOM_SYNC.sendPatch(state.roomCode, {
+    status: "playing",
+    p1Name: state.p1Name,
+    p2Name: state.p2Name,
+    p1Score: 0,
+    p2Score: 0,
+    currentRound: 1,
+    totalRounds: state.totalRounds,
+    wordQueue: state.wordQueue,
+    revealedHints: 1,
+    lockedPlayers: state.lockedPlayers,
+    roundEnded: false
+  });
 
-function revealNextHint() {
-  if (state.roundEnded || state.revealedHints >= 3) return;
-  const idx = state.revealedHints++;
-  renderHintCard(idx, state.currentWordObj.hints[idx]);
-  el("currentPointsValue").textContent = HINT_POINTS[idx];
-  el("botStateText").textContent = `يعرض التلميح ${state.revealedHints} من 3`;
-  sfx.hint();
-  syncSnapshot();
+  state.currentWordObj = state.wordQueue[0];
   state.hintTimeLeft = HINT_DURATION_MS;
   startHintTimer();
 }
@@ -355,8 +444,16 @@ function startHintTimer() {
     el("hintTimerSeconds").textContent = Math.ceil(Math.max(0, state.hintTimeLeft) / 1000) + "ث";
     if (state.hintTimeLeft <= 0) {
       clearInterval(state.hintInterval); state.hintInterval = null;
-      if (state.revealedHints < 3) revealNextHint();
-      else finishRound(null, `انتهى الوقت! الإجابة: "${state.currentWordObj.word}"`);
+      if (state.isHost) {
+        if (state.revealedHints < 3) {
+          state.revealedHints += 1;
+          state.hintTimeLeft = HINT_DURATION_MS;
+          syncRoundState();
+          startHintTimer();
+        } else {
+          finishRound(null, `انتهى الوقت! الإجابة: "${state.currentWordObj.word}"`);
+        }
+      }
     }
   }, 100);
 }
@@ -392,27 +489,52 @@ function triggerBuzzer(playerNum) {
 function handleWrong(playerNum, msg) {
   clearInterval(state.answerInterval); state.answerInterval = null;
   sfx.wrong();
-  state.lockedPlayers[playerNum] = true; state.activePlayer = null;
+  state.lockedPlayers[playerNum] = true;
+  state.activePlayer = null;
   el("answerOverlay").classList.add("hidden-screen");
   updateBuzzersUI();
-  syncSnapshot();
+  syncRoundState();
+
   if (state.lockedPlayers[1] && state.lockedPlayers[2]) {
     finishRound(null, `لم يصب أي فريق! الإجابة: "${state.currentWordObj.word}"`);
   } else {
+    state.hintTimeLeft = HINT_DURATION_MS;
     startHintTimer();
   }
 }
 
 function finishRound(winner, msg) {
   clearTimers();
-  state.roundEnded = true; state.roundActive = false; state.activePlayer = null;
-  updateBuzzersUI(); syncSnapshot();
+  state.roundEnded = true;
+  state.roundActive = false;
+  state.activePlayer = null;
+  updateBuzzersUI();
+
   const box = el("roundFeedbackBox");
   box.classList.remove("hidden-screen", "bg-emerald-500/15", "border-emerald-500/40", "bg-slate-800/80", "border-slate-600");
   box.classList.add(winner ? "bg-emerald-500/15" : "bg-slate-800/80", winner ? "border-emerald-500/40" : "border-slate-600");
   el("feedbackTitle").textContent = winner ? `🎉 ${msg}` : `⏱️ ${msg}`;
   el("feedbackSub").textContent = "استعد للجولة التالية...";
-  state.nextRoundTimeout = setTimeout(startNextRound, 2800);
+
+  if (!state.isHost) return;
+
+  if (state.currentRound >= state.totalRounds) {
+    ROOM_SYNC.sendPatch(state.roomCode, { status: "finished", p1Score: state.p1Score, p2Score: state.p2Score, roundEnded: true });
+    state.nextRoundTimeout = setTimeout(endMatch, 2200);
+    return;
+  }
+
+  state.nextRoundTimeout = setTimeout(() => {
+    state.currentRound += 1;
+    state.revealedHints = 1;
+    state.lastRenderedHints = 0;
+    state.lockedPlayers = { 1: false, 2: false };
+    state.roundEnded = false;
+    state.roundActive = true;
+    state.hintTimeLeft = HINT_DURATION_MS;
+    syncRoundState();
+    startHintTimer();
+  }, 2800);
 }
 
 function endMatch() {
@@ -437,19 +559,25 @@ document.querySelectorAll(".round-choice").forEach(btn => {
     state.totalRounds = parseInt(btn.dataset.rounds, 10);
   });
 });
-el("startGameBtn").addEventListener("click", startNewMatch);
-el("playAgainBtn").addEventListener("click", startNewMatch);
-el("changeNamesBtn").addEventListener("click", () => { clearTimers(); showScreen("startScreen"); });
+el("startGameBtn").addEventListener("click", enterRoomLobby);
+if (el("hostStartMatchBtn")) el("hostStartMatchBtn").addEventListener("click", hostStartMatch);
+if (el("leaveRoomBtn")) {
+  el("leaveRoomBtn").addEventListener("click", async () => {
+    clearTimers();
+    await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
+    ROOM_SYNC.disconnect();
+    showScreen("startScreen");
+  });
+}
+el("playAgainBtn").addEventListener("click", hostStartMatch);
+el("changeNamesBtn").addEventListener("click", async () => {
+  clearTimers();
+  await ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
+  ROOM_SYNC.disconnect();
+  showScreen("startScreen");
+});
 el("p1BuzzerBtn").addEventListener("click", () => triggerBuzzer(1));
 el("p2BuzzerBtn").addEventListener("click", () => triggerBuzzer(2));
-el("extraHintBtn").addEventListener("click", async () => {
-  if (state.extraHintUsed || !state.roundActive || state.roundEnded) return;
-  const ok = await showRewardedAd();
-  if (!ok) return;
-  state.extraHintUsed = true;
-  el("extraHintBtn").disabled = true;
-  renderHintCard(2, `أول حرف: "${state.currentWordObj.word.trim()[0]}" — عدد الحروف: ${state.currentWordObj.word.trim().length}`, true);
-});
 el("answerForm").addEventListener("submit", (e) => {
   e.preventDefault();
   if (state.activePlayer === null || state.roundEnded) return;
@@ -461,6 +589,7 @@ el("answerForm").addEventListener("submit", (e) => {
     const pts = HINT_POINTS[Math.min(2, state.revealedHints - 1)];
     if (p === 1) state.p1Score += pts; else state.p2Score += pts;
     updateScoresUI(); sfx.correct();
+    syncRoundState();
     finishRound(p, `إجابة صحيحة من ${p === 1 ? state.p1Name : state.p2Name}! (+${pts})`);
   } else {
     handleWrong(p, "إجابة خاطئة!");
@@ -471,5 +600,8 @@ window.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (k === "a" || k === "ش") triggerBuzzer(1);
   if (k === "l" || k === "م") triggerBuzzer(2);
+});
+window.addEventListener("beforeunload", () => {
+  ROOM_SYNC.leaveSeat(state.roomCode, state.mySeat);
 });
 loadBank().catch(err => { el("lobbyError").textContent = err.message; });
