@@ -1,20 +1,75 @@
 const QUESTIONS_URL = "./data/questions.json";
-const HINT_DURATION_MS = 4000;
+const HINT_DURATION_MS = 40000; // 40 ثانية بين كل تلميح
 const ANSWER_DURATION_MS = 10000;
 const HINT_POINTS = [50, 30, 15];
 
-// محول مزامنة الغرفة (BroadcastChannel محلي؛ استبدله بـ Firebase/Supabase للعب بين أجهزة مختلفة)
+// رابط قاعدة بيانات Firebase Realtime Database (بدون / في النهاية)
+const FIREBASE_DB_URL = "https://botq-1e13f-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+// محول مزامنة الغرفة (Firebase Realtime Database مع احتياط BroadcastChannel)
 const ROOM_SYNC = {
   channel: null,
+  source: null,
+  lastRemoteTs: 0,
+
   connect(roomCode, onState) {
-    if (this.channel) this.channel.close();
-    this.channel = new BroadcastChannel(`bot_challenge_${roomCode}`);
-    this.channel.onmessage = (e) => {
-      if (e.data?.type === "SYNC") onState(e.data.state);
-    };
+    this.disconnect();
+    const safeRoom = encodeURIComponent(roomCode);
+
+    if (FIREBASE_DB_URL) {
+      const url = `${FIREBASE_DB_URL}/rooms/${safeRoom}.json`;
+      this.source = new EventSource(url);
+
+      const handlePayload = (raw) => {
+        if (!raw || raw === "null") return;
+        try {
+          const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+          if (!data || !data.updatedAt || data.updatedAt <= this.lastRemoteTs) return;
+          this.lastRemoteTs = data.updatedAt;
+          onState(data);
+        } catch (_) {}
+      };
+
+      this.source.addEventListener("put", (e) => {
+        try {
+          const parsed = JSON.parse(e.data);
+          handlePayload(parsed?.data);
+        } catch (_) {}
+      });
+
+      this.source.addEventListener("patch", (e) => {
+        try {
+          const parsed = JSON.parse(e.data);
+          handlePayload(parsed?.data);
+        } catch (_) {}
+      });
+    } else {
+      this.channel = new BroadcastChannel(`bot_challenge_${roomCode}`);
+      this.channel.onmessage = (e) => {
+        if (e.data?.type === "SYNC" && e.data.state) onState(e.data.state);
+      };
+    }
   },
-  send(stateObj) {
-    if (this.channel) this.channel.postMessage({ type: "SYNC", state: stateObj });
+
+  async send(roomCode, stateObj) {
+    const payload = { ...stateObj, updatedAt: Date.now() };
+    this.lastRemoteTs = payload.updatedAt;
+
+    if (FIREBASE_DB_URL) {
+      const safeRoom = encodeURIComponent(roomCode);
+      await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}.json`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }).catch(() => {});
+    } else if (this.channel) {
+      this.channel.postMessage({ type: "SYNC", state: payload });
+    }
+  },
+
+  disconnect() {
+    if (this.source) { this.source.close(); this.source = null; }
+    if (this.channel) { this.channel.close(); this.channel = null; }
   }
 };
 
@@ -172,15 +227,62 @@ function updateBuzzersUI() {
 }
 
 function syncSnapshot() {
-  ROOM_SYNC.send({
-    roomCode: state.roomCode, p1Name: state.p1Name, p2Name: state.p2Name,
-    p1Score: state.p1Score, p2Score: state.p2Score,
-    currentRound: state.currentRound, totalRounds: state.totalRounds,
+  ROOM_SYNC.send(state.roomCode, {
+    roomCode: state.roomCode,
+    p1Name: state.p1Name,
+    p2Name: state.p2Name,
+    p1Score: state.p1Score,
+    p2Score: state.p2Score,
+    currentRound: state.currentRound,
+    totalRounds: state.totalRounds,
     category: state.currentWordObj?.category || "",
     revealedHints: state.revealedHints,
     hints: (state.currentWordObj?.hints || []).slice(0, state.revealedHints),
-    lockedPlayers: state.lockedPlayers, roundEnded: state.roundEnded
+    lockedPlayers: state.lockedPlayers,
+    roundEnded: state.roundEnded
   });
+}
+
+function renderHintCard(idx, text, extra = false) {
+  const colors = [
+    "border-emerald-500/40 bg-emerald-500/10 text-emerald-100",
+    "border-amber-500/40 bg-amber-500/10 text-amber-100",
+    "border-sky-500/40 bg-sky-500/10 text-sky-100"
+  ];
+  const card = document.createElement("div");
+  card.className = `animate-hint rounded-2xl border p-3.5 sm:p-4 ${extra ? "border-violet-400/50 bg-violet-500/15 text-violet-100" : colors[idx]}`;
+  card.innerHTML = `<div class="text-[11px] font-extrabold opacity-80 mb-1">${extra ? "تلميح إضافي (إعلان)" : `تلميح ${idx + 1} (${HINT_POINTS[idx]} نقطة)`}</div><div class="text-sm sm:text-lg font-bold">${text}</div>`;
+  el("hintsContainer").appendChild(card);
+}
+
+function applyRemoteState(remote) {
+  if (!remote) return;
+  state.p1Name = remote.p1Name || state.p1Name;
+  state.p2Name = remote.p2Name || state.p2Name;
+  state.p1Score = Number(remote.p1Score ?? state.p1Score);
+  state.p2Score = Number(remote.p2Score ?? state.p2Score);
+  state.currentRound = Number(remote.currentRound ?? state.currentRound);
+  state.totalRounds = Number(remote.totalRounds ?? state.totalRounds);
+  state.lockedPlayers = remote.lockedPlayers || state.lockedPlayers;
+  state.roundEnded = Boolean(remote.roundEnded);
+
+  ["p1DisplayName", "p1BuzzerName", "finalP1Name"].forEach(id => el(id).textContent = state.p1Name);
+  ["p2DisplayName", "p2BuzzerName", "finalP2Name"].forEach(id => el(id).textContent = state.p2Name);
+  el("activeRoomLabel").textContent = remote.roomCode || state.roomCode;
+  el("currentRoundText").textContent = Math.max(1, state.currentRound);
+  el("totalRoundsText").textContent = state.totalRounds;
+  if (remote.category) el("categoryBadge").textContent = remote.category;
+  updateScoresUI();
+  updateBuzzersUI();
+
+  if (Array.isArray(remote.hints) && remote.hints.length > state.revealedHints) {
+    for (let i = state.revealedHints; i < remote.hints.length; i++) {
+      renderHintCard(i, remote.hints[i]);
+    }
+    state.revealedHints = remote.hints.length;
+    el("currentPointsValue").textContent = HINT_POINTS[Math.min(2, state.revealedHints - 1)];
+    el("botStateText").textContent = `يعرض التلميح ${state.revealedHints} من 3`;
+  }
 }
 
 function startNewMatch() {
@@ -204,25 +306,10 @@ function startNewMatch() {
   el("totalRoundsText").textContent = state.totalRounds;
   updateScoresUI();
 
-  ROOM_SYNC.connect(state.roomCode, (remote) => {
-    state.p1Score = remote.p1Score; state.p2Score = remote.p2Score;
-    updateScoresUI();
-  });
+  ROOM_SYNC.connect(state.roomCode, applyRemoteState);
 
   showScreen("gameScreen");
   startNextRound();
-}
-
-function renderHintCard(idx, text, extra = false) {
-  const colors = [
-    "border-emerald-500/40 bg-emerald-500/10 text-emerald-100",
-    "border-amber-500/40 bg-amber-500/10 text-amber-100",
-    "border-sky-500/40 bg-sky-500/10 text-sky-100"
-  ];
-  const card = document.createElement("div");
-  card.className = `animate-hint rounded-2xl border p-3.5 sm:p-4 ${extra ? "border-violet-400/50 bg-violet-500/15 text-violet-100" : colors[idx]}`;
-  card.innerHTML = `<div class="text-[11px] font-extrabold opacity-80 mb-1">${extra ? "تلميح إضافي (إعلان)" : `تلميح ${idx + 1} (${HINT_POINTS[idx]} نقطة)`}</div><div class="text-sm sm:text-lg font-bold">${text}</div>`;
-  el("hintsContainer").appendChild(card);
 }
 
 function startNextRound() {
@@ -260,6 +347,7 @@ function revealNextHint() {
 function startHintTimer() {
   clearInterval(state.hintInterval);
   el("hintTimerLabel").textContent = state.revealedHints < 3 ? "التلميح التالي خلال..." : "الفرصة الأخيرة...";
+  el("hintTimerSeconds").textContent = Math.ceil(state.hintTimeLeft / 1000) + "ث";
   state.hintInterval = setInterval(() => {
     if (state.activePlayer !== null || state.roundEnded) return;
     state.hintTimeLeft -= 100;
