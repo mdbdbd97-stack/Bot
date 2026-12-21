@@ -10,7 +10,6 @@ const clientId = "c_" + Math.random().toString(36).slice(2, 10);
 
 const ROOM_SYNC = {
   channel: null,
-  source: null,
   heartbeatTimer: null,
   pollTimer: null,
   lastRemoteTs: 0,
@@ -23,10 +22,17 @@ const ROOM_SYNC = {
     const pull = async () => {
       try {
         const res = await fetch(url, { cache: "no-store" });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data) onRoomUpdate(data);
-      } catch (_) {}
+        if (!res.ok) {
+          if (el("inviteStatusText")) el("inviteStatusText").textContent = `خطأ Firebase: ${res.status}`;
+          return;
+        }
+        const text = await res.text();
+        if (!text || text === "null") return;
+        const data = JSON.parse(text);
+        if (data && typeof data === "object") onRoomUpdate(data);
+      } catch (_) {
+        if (el("inviteStatusText")) el("inviteStatusText").textContent = "تعذر قراءة بيانات الغرفة";
+      }
     };
 
     pull();
@@ -42,30 +48,7 @@ const ROOM_SYNC = {
 
   connect(roomCode, onRoomUpdate) {
     this.disconnect();
-    const safeRoom = encodeURIComponent(roomCode);
-
     if (FIREBASE_DB_URL) {
-      const url = `${FIREBASE_DB_URL}/rooms/${safeRoom}.json`;
-      try {
-        this.source = new EventSource(url);
-
-        const handlePayload = (raw) => {
-          if (!raw || raw === "null") return;
-          try {
-            const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-            if (!data) return;
-            onRoomUpdate(data);
-          } catch (_) {}
-        };
-
-        this.source.addEventListener("put", (e) => {
-          try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
-        });
-        this.source.addEventListener("patch", (e) => {
-          try { handlePayload(JSON.parse(e.data)?.data); } catch (_) {}
-        });
-      } catch (_) {}
-
       this.startPolling(roomCode, onRoomUpdate);
     } else {
       this.channel = new BroadcastChannel(`bot_challenge_${roomCode}`);
@@ -97,7 +80,9 @@ const ROOM_SYNC = {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(seatData)
-      }).catch(() => {});
+      }).catch(() => {
+        if (el("inviteStatusText")) el("inviteStatusText").textContent = "فشل تسجيل المقعد";
+      });
     }
 
     const pushHeartbeat = async () => {
@@ -118,6 +103,19 @@ const ROOM_SYNC = {
     this.heartbeatTimer = setInterval(pushHeartbeat, 5000);
     if (this.channel) {
       this.channel.postMessage({ type: "JOIN", seat, seatData });
+    }
+  },
+
+  async fetchLatestRoom(roomCode) {
+    if (!FIREBASE_DB_URL) return null;
+    try {
+      const res = await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`, { cache: "no-store" });
+      if (!res.ok) return null;
+      const text = await res.text();
+      if (!text || text === "null") return null;
+      return JSON.parse(text);
+    } catch (_) {
+      return null;
     }
   },
 
@@ -152,7 +150,6 @@ const ROOM_SYNC = {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
     this.stopPolling();
-    if (this.source) { this.source.close(); this.source = null; }
     if (this.channel) { this.channel.close(); this.channel = null; }
   }
 };
@@ -469,15 +466,8 @@ async function enterRoomLobby() {
   state.roomCode = roomCode;
   state.p1Name = el("p1NameInput").value.trim() || "الفريق 1";
   state.p2Name = el("p2NameInput").value.trim() || "الفريق 2";
-  state.wordQueue = shuffleArray(pool).slice(0, Math.min(state.totalRounds, pool.length));
-  state.totalRounds = state.wordQueue.length;
 
-  let existing = null;
-  if (FIREBASE_DB_URL) {
-    const res = await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`, { cache: "no-store" }).catch(() => null);
-    if (res?.ok) existing = await res.json().catch(() => null);
-  }
-
+  const existing = await ROOM_SYNC.fetchLatestRoom(roomCode);
   const teamAfree = !isMemberActive(existing?.members?.teamA);
   const teamBfree = !isMemberActive(existing?.members?.teamB);
 
@@ -488,6 +478,14 @@ async function enterRoomLobby() {
 
   state.mySeat = teamAfree ? "teamA" : "teamB";
   state.isHost = state.mySeat === "teamA";
+
+  if (state.isHost) {
+    state.wordQueue = shuffleArray(pool).slice(0, Math.min(state.totalRounds, pool.length));
+    state.totalRounds = state.wordQueue.length;
+  } else if (Array.isArray(existing?.wordQueue) && existing.wordQueue.length) {
+    state.wordQueue = existing.wordQueue;
+    state.totalRounds = existing.wordQueue.length;
+  }
 
   if (el("waitRoomCode")) el("waitRoomCode").textContent = roomCode;
   if (el("inviteStatusText")) el("inviteStatusText").textContent = "";
@@ -619,7 +617,13 @@ function finishRound(winner, msg) {
     return;
   }
 
-  state.nextRoundTimeout = setTimeout(() => {
+  state.nextRoundTimeout = setTimeout(async () => {
+    const latest = await ROOM_SYNC.fetchLatestRoom(state.roomCode);
+    if (latest) {
+      state.p1Score = Number(latest.p1Score ?? state.p1Score);
+      state.p2Score = Number(latest.p2Score ?? state.p2Score);
+      updateScoresUI();
+    }
     state.currentRound += 1;
     state.revealedHints = 1;
     state.lastRenderedHints = 0;
@@ -729,6 +733,17 @@ window.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (k === "a" || k === "ش") triggerBuzzer(1);
   if (k === "l" || k === "م") triggerBuzzer(2);
+});
+
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible" && state.roomCode && ROOM_SYNC.heartbeatTimer && FIREBASE_DB_URL) {
+    const safeRoom = encodeURIComponent(state.roomCode);
+    await fetch(`${FIREBASE_DB_URL}/rooms/${safeRoom}/members/${state.mySeat}/lastSeen.json`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Date.now())
+    }).catch(() => {});
+  }
 });
 
 window.addEventListener("beforeunload", () => {
