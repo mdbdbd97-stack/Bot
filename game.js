@@ -21,7 +21,10 @@ const ROOM_SYNC = {
     if (!FIREBASE_DB_URL) return;
     const url = `${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`;
 
+    let pulling = false;
     const pull = async () => {
+      if (pulling) return;
+      pulling = true;
       try {
         const res = await fetch(url, { cache: "no-store" });
         if (!res.ok) {
@@ -34,11 +37,13 @@ const ROOM_SYNC = {
         if (data && typeof data === "object") onRoomUpdate(data);
       } catch (_) {
         if (el("inviteStatusText")) el("inviteStatusText").textContent = "تعذر قراءة بيانات الغرفة";
+      } finally {
+        pulling = false;
       }
     };
 
     pull();
-    this.pollTimer = setInterval(pull, 2500);
+    this.pollTimer = setInterval(pull, 1000);
   },
 
   stopPolling() {
@@ -587,6 +592,11 @@ function applyRoomSnapshot(room) {
       el("hintProgressBar").style.width = "0%";
       renderRoundFeedback(state.roundWinner, state.roundMessage);
 
+      // المضيف وحده يدير الانتقال. إذا أنهى اللاعب الثاني الجولة، يبدأ المضيف الانتقال عند استلام التحديث.
+      if (state.isHost && !state.nextRoundTimeout) {
+        finishRound(state.roundWinner, state.roundMessage);
+      }
+
       if (
         Number(state.currentRound || 0) >= Number(state.totalRounds || 0) &&
         room.updatedAt &&
@@ -768,6 +778,8 @@ function handleWrong(playerNum, msg) {
 }
 
 function finishRound(winner, msg) {
+  // يمنع جدولة الانتقال مرتين إذا وصل تحديث Firebase بالتزامن مع إنهاء الجولة محلياً.
+  if (state.roundEnded && state.nextRoundTimeout) return;
   clearTimers();
   state.roundEnded = true;
   state.roundActive = false;
@@ -846,6 +858,8 @@ function finishRound(winner, msg) {
       roundWinner: null
     });
 
+    // انتهى انتقال الجولة؛ اسمح بجدولة انتقال الجولة التالية لاحقاً.
+    state.nextRoundTimeout = null;
     startHintTimer();
   }, 2800);
 }
@@ -939,7 +953,7 @@ if (el("extraHintBtn")) {
   });
 }
 
-el("answerForm").addEventListener("submit", (e) => {
+el("answerForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const myNum = getMyPlayerNum();
   if (state.activePlayer !== myNum || state.roundEnded || !state.currentWordObj) return;
@@ -953,7 +967,7 @@ el("answerForm").addEventListener("submit", (e) => {
     updateScoresUI();
     sfx.correct();
     const winMsg = `إجابة صحيحة من ${p === 1 ? state.p1Name : state.p2Name}! (+${pts})`;
-    ROOM_SYNC.sendPatch(state.roomCode, {
+    await ROOM_SYNC.sendPatch(state.roomCode, {
       roundSeq: state.roundSeq,
       p1Score: state.p1Score,
       p2Score: state.p2Score,
