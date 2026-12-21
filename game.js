@@ -126,6 +126,52 @@ const ROOM_SYNC = {
   }
 };
 
+async function showRewardedAd() {
+  if (window.Capacitor?.Plugins?.AdMob) {
+    try {
+      await window.Capacitor.Plugins.AdMob.prepareRewardVideoAd({
+        adId: "ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY"
+      });
+      const res = await window.Capacitor.Plugins.AdMob.showRewardVideoAd();
+      return Boolean(res?.type || res);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  return new Promise((resolve) => {
+    const modal = document.getElementById("adModal");
+    if (!modal) return resolve(true);
+    const countdown = document.getElementById("adCountdown");
+    const claimBtn = document.getElementById("adClaimBtn");
+    const cancelBtn = document.getElementById("adCancelBtn");
+    let left = 4;
+    claimBtn.disabled = true;
+    countdown.textContent = `يرجى الانتظار ${left} ثوانٍ...`;
+    modal.classList.remove("hidden-screen");
+
+    const timer = setInterval(() => {
+      left -= 1;
+      if (left > 0) countdown.textContent = `يرجى الانتظار ${left} ثوانٍ...`;
+      else {
+        clearInterval(timer);
+        countdown.textContent = "اكتمل الإعلان! افتح التلميح الإضافي.";
+        claimBtn.disabled = false;
+      }
+    }, 1000);
+
+    const done = (ok) => {
+      clearInterval(timer);
+      modal.classList.add("hidden-screen");
+      claimBtn.onclick = null;
+      cancelBtn.onclick = null;
+      resolve(ok);
+    };
+    claimBtn.onclick = () => done(true);
+    cancelBtn.onclick = () => done(false);
+  });
+}
+
 let wordBank = [];
 let soundEnabled = true;
 let audioCtx = null;
@@ -330,7 +376,7 @@ function applyRoomSnapshot(room) {
       state.roundActive = true;
       el("roundFeedbackBox").classList.add("hidden-screen");
       el("answerOverlay").classList.add("hidden-screen");
-      el("extraHintBtn").disabled = false;
+      if (el("extraHintBtn")) el("extraHintBtn").disabled = false;
       if (!state.isHost) {
         state.hintTimeLeft = HINT_DURATION_MS;
         startHintTimer();
@@ -377,7 +423,6 @@ async function enterRoomLobby() {
   state.wordQueue = shuffleArray(pool).slice(0, Math.min(state.totalRounds, pool.length));
   state.totalRounds = state.wordQueue.length;
 
-  // فحص سريع لحالة الغرفة قبل تحديد المقعد
   let existing = null;
   if (FIREBASE_DB_URL) {
     const res = await fetch(`${FIREBASE_DB_URL}/rooms/${encodeURIComponent(roomCode)}.json`).catch(() => null);
@@ -493,7 +538,7 @@ function handleWrong(playerNum, msg) {
   state.activePlayer = null;
   el("answerOverlay").classList.add("hidden-screen");
   updateBuzzersUI();
-  syncRoundState();
+  ROOM_SYNC.sendPatch(state.roomCode, { lockedPlayers: state.lockedPlayers });
 
   if (state.lockedPlayers[1] && state.lockedPlayers[2]) {
     finishRound(null, `لم يصب أي فريق! الإجابة: "${state.currentWordObj.word}"`);
@@ -578,18 +623,30 @@ el("changeNamesBtn").addEventListener("click", async () => {
 });
 el("p1BuzzerBtn").addEventListener("click", () => triggerBuzzer(1));
 el("p2BuzzerBtn").addEventListener("click", () => triggerBuzzer(2));
+if (el("extraHintBtn")) {
+  el("extraHintBtn").addEventListener("click", async () => {
+    if (state.extraHintUsed || !state.roundActive || state.roundEnded || !state.currentWordObj) return;
+    const ok = await showRewardedAd();
+    if (!ok) return;
+    state.extraHintUsed = true;
+    el("extraHintBtn").disabled = true;
+    const w = state.currentWordObj.word.trim();
+    renderHintCard(2, `أول حرف: "${w[0]}" — عدد الحروف: ${w.length}`, true);
+  });
+}
 el("answerForm").addEventListener("submit", (e) => {
   e.preventDefault();
-  if (state.activePlayer === null || state.roundEnded) return;
+  if (state.activePlayer === null || state.roundEnded || !state.currentWordObj) return;
   const guess = el("answerInput").value.trim();
   const p = state.activePlayer;
   if (isCorrectGuess(guess, state.currentWordObj)) {
     clearInterval(state.answerInterval); state.answerInterval = null;
     el("answerOverlay").classList.add("hidden-screen");
-    const pts = HINT_POINTS[Math.min(2, state.revealedHints - 1)];
+    const pts = HINT_POINTS[Math.min(2, Math.max(0, state.revealedHints - 1))];
     if (p === 1) state.p1Score += pts; else state.p2Score += pts;
-    updateScoresUI(); sfx.correct();
-    syncRoundState();
+    updateScoresUI();
+    sfx.correct();
+    ROOM_SYNC.sendPatch(state.roomCode, { p1Score: state.p1Score, p2Score: state.p2Score });
     finishRound(p, `إجابة صحيحة من ${p === 1 ? state.p1Name : state.p2Name}! (+${pts})`);
   } else {
     handleWrong(p, "إجابة خاطئة!");
