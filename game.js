@@ -270,6 +270,8 @@ const state = {
   lockedPlayers: { 1: false, 2: false },
   roundActive: false,
   roundEnded: false,
+  roundMessage: "",
+  roundWinner: null,
   nextRoundTimeout: null,
   lastRenderedHints: 0
 };
@@ -333,17 +335,28 @@ function isMemberActive(member) {
   return ts > 0 && (Date.now() - ts) < PRESENCE_TTL_MS;
 }
 
+function getMyPlayerNum() {
+  return state.mySeat === "teamA" ? 1 : 2;
+}
+
 function updateScoresUI() {
   el("p1Score").textContent = state.p1Score;
   el("p2Score").textContent = state.p2Score;
 }
 
 function updateBuzzersUI() {
+  const myNum = getMyPlayerNum();
   const canBuzz = state.roundActive && !state.roundEnded && state.activePlayer === null;
-  el("p1BuzzerBtn").disabled = !canBuzz || state.lockedPlayers[1];
-  el("p2BuzzerBtn").disabled = !canBuzz || state.lockedPlayers[2];
-  el("p1StatusBadge").textContent = state.lockedPlayers[1] ? "🔒 مقفل" : "";
-  el("p2StatusBadge").textContent = state.lockedPlayers[2] ? "🔒 مقفل" : "";
+
+  el("p1BuzzerBtn").disabled = !canBuzz || Boolean(state.lockedPlayers?.[1]) || myNum !== 1;
+  el("p2BuzzerBtn").disabled = !canBuzz || Boolean(state.lockedPlayers?.[2]) || myNum !== 2;
+
+  el("p1StatusBadge").textContent = state.lockedPlayers?.[1]
+    ? "🔒 مقفل"
+    : (myNum === 1 ? "فريقك" : "خصمك");
+  el("p2StatusBadge").textContent = state.lockedPlayers?.[2]
+    ? "🔒 مقفل"
+    : (myNum === 2 ? "فريقك" : "خصمك");
 }
 
 function renderHintCard(idx, text, extra = false) {
@@ -358,6 +371,51 @@ function renderHintCard(idx, text, extra = false) {
   el("hintsContainer").appendChild(card);
 }
 
+function renderRoundFeedback(winner, msg) {
+  const box = el("roundFeedbackBox");
+  if (!box || !msg) return;
+  box.classList.remove("hidden-screen", "bg-emerald-500/15", "border-emerald-500/40", "bg-slate-800/80", "border-slate-600");
+  box.classList.add(winner ? "bg-emerald-500/15" : "bg-slate-800/80", winner ? "border-emerald-500/40" : "border-slate-600");
+  el("feedbackTitle").textContent = winner ? `🎉 ${msg}` : `⏱️ ${msg}`;
+  el("feedbackSub").textContent = "استعد للجولة التالية...";
+}
+
+function openAnswerOverlayFor(playerNum) {
+  const myNum = getMyPlayerNum();
+  const name = playerNum === 1 ? state.p1Name : state.p2Name;
+  const isMine = playerNum === myNum;
+
+  el("activePlayerTag").textContent = isMine
+    ? `🔔 دورك أنت (${name}) — أجب الآن!`
+    : `⏳ ${name} يكتب الإجابة الآن...`;
+
+  el("activePlayerTag").className = playerNum === 1
+    ? "px-4 py-1.5 rounded-full text-sm font-black mb-3 bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+    : "px-4 py-1.5 rounded-full text-sm font-black mb-3 bg-rose-500/20 text-rose-300 border border-rose-500/40";
+
+  el("answerInput").value = "";
+  el("answerInput").disabled = !isMine;
+  const submitBtn = el("answerForm").querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = !isMine;
+
+  el("answerOverlay").classList.remove("hidden-screen");
+  if (isMine) setTimeout(() => el("answerInput").focus(), 50);
+
+  clearInterval(state.answerInterval);
+  state.answerTimeLeft = ANSWER_DURATION_MS;
+  el("answerProgressBar").style.width = "100%";
+  el("answerTimerText").textContent = "10 ث";
+
+  state.answerInterval = setInterval(() => {
+    state.answerTimeLeft -= 100;
+    el("answerProgressBar").style.width = Math.max(0, (state.answerTimeLeft / ANSWER_DURATION_MS) * 100) + "%";
+    el("answerTimerText").textContent = Math.ceil(Math.max(0, state.answerTimeLeft) / 1000) + " ث";
+    if (state.answerTimeLeft <= 0 && isMine) {
+      handleWrong(playerNum, "انتهى وقت الإجابة!");
+    }
+  }, 100);
+}
+
 function syncRoundState() {
   ROOM_SYNC.sendPatch(state.roomCode, {
     p1Name: state.p1Name,
@@ -368,8 +426,11 @@ function syncRoundState() {
     totalRounds: state.totalRounds,
     wordQueue: state.wordQueue,
     revealedHints: state.revealedHints,
+    activePlayer: null,
     lockedPlayers: state.lockedPlayers,
-    roundEnded: state.roundEnded
+    roundEnded: state.roundEnded,
+    roundMessage: "",
+    roundWinner: null
   });
 }
 
@@ -382,8 +443,8 @@ function applyRoomSnapshot(room) {
 
   state.p1Name = members.teamA?.name || room.p1Name || state.p1Name;
   state.p2Name = members.teamB?.name || room.p2Name || state.p2Name;
-  ["p1DisplayName", "p1BuzzerName", "finalP1Name"].forEach(id => el(id).textContent = state.p1Name);
-  ["p2DisplayName", "p2BuzzerName", "finalP2Name"].forEach(id => el(id).textContent = state.p2Name);
+  ["p1DisplayName", "p1BuzzerName", "finalP1Name"].forEach(id => { if (el(id)) el(id).textContent = state.p1Name; });
+  ["p2DisplayName", "p2BuzzerName", "finalP2Name"].forEach(id => { if (el(id)) el(id).textContent = state.p2Name; });
 
   if (el("slotAStatus")) el("slotAStatus").textContent = aActive ? `متصل (${state.p1Name})` : "بانتظار الدخول...";
   if (el("slotBStatus")) el("slotBStatus").textContent = bActive ? `متصل (${state.p2Name})` : "بانتظار الدخول...";
@@ -399,17 +460,22 @@ function applyRoomSnapshot(room) {
     state.totalRounds = room.wordQueue.length;
     state.p1Score = Number(room.p1Score ?? state.p1Score);
     state.p2Score = Number(room.p2Score ?? state.p2Score);
-    state.lockedPlayers = room.lockedPlayers || state.lockedPlayers;
+    state.lockedPlayers = {
+      1: Boolean(room.lockedPlayers?.[1]),
+      2: Boolean(room.lockedPlayers?.[2])
+    };
     state.roundEnded = Boolean(room.roundEnded);
+    state.roundMessage = room.roundMessage || "";
+    state.roundWinner = room.roundWinner ?? null;
     updateScoresUI();
-    updateBuzzersUI();
 
     showScreen("gameScreen");
     el("activeRoomLabel").textContent = state.roomCode;
     el("totalRoundsText").textContent = state.totalRounds;
 
-    const roundChanged = room.currentRound !== state.currentRound;
-    state.currentRound = Number(room.currentRound || 1);
+    const nextRound = Number(room.currentRound || 1);
+    const roundChanged = nextRound !== state.currentRound;
+    state.currentRound = nextRound;
     state.currentWordObj = state.wordQueue[state.currentRound - 1];
     el("currentRoundText").textContent = state.currentRound;
     el("categoryBadge").textContent = state.currentWordObj?.category || "عام";
@@ -439,6 +505,26 @@ function applyRoomSnapshot(room) {
       el("currentPointsValue").textContent = HINT_POINTS[Math.min(2, targetHints - 1)];
       el("botStateText").textContent = `يعرض التلميح ${targetHints} من 3`;
       sfx.hint();
+    }
+
+    const remoteActive = room.activePlayer ?? null;
+    if (remoteActive !== null && !state.roundEnded) {
+      if (state.activePlayer !== remoteActive) {
+        clearInterval(state.hintInterval); state.hintInterval = null;
+        state.activePlayer = remoteActive;
+        sfx.buzzer();
+        updateBuzzersUI();
+        openAnswerOverlayFor(remoteActive);
+      }
+    } else {
+      clearInterval(state.answerInterval); state.answerInterval = null;
+      state.activePlayer = null;
+      el("answerOverlay").classList.add("hidden-screen");
+      updateBuzzersUI();
+    }
+
+    if (state.roundMessage) {
+      renderRoundFeedback(state.roundWinner, state.roundMessage);
     }
   } else if (room.status === "finished") {
     state.p1Score = Number(room.p1Score ?? state.p1Score);
@@ -503,9 +589,12 @@ async function hostStartMatch() {
   state.currentRound = 1;
   state.revealedHints = 0;
   state.lastRenderedHints = 0;
+  state.activePlayer = null;
   state.lockedPlayers = { 1: false, 2: false };
   state.roundEnded = false;
   state.roundActive = true;
+  state.roundMessage = "";
+  state.roundWinner = null;
 
   await ROOM_SYNC.sendPatch(state.roomCode, {
     status: "playing",
@@ -517,8 +606,11 @@ async function hostStartMatch() {
     totalRounds: state.totalRounds,
     wordQueue: state.wordQueue,
     revealedHints: 1,
+    activePlayer: null,
     lockedPlayers: state.lockedPlayers,
-    roundEnded: false
+    roundEnded: false,
+    roundMessage: "",
+    roundWinner: null
   });
 
   state.currentWordObj = state.wordQueue[0];
@@ -551,32 +643,28 @@ function startHintTimer() {
   }, 100);
 }
 
-function triggerBuzzer(playerNum) {
+async function triggerBuzzer(playerNum) {
+  const myNum = getMyPlayerNum();
+  if (playerNum !== myNum) return;
   if (!state.roundActive || state.roundEnded || state.activePlayer !== null || state.lockedPlayers[playerNum]) return;
+
+  const latest = await ROOM_SYNC.fetchLatestRoom(state.roomCode);
+  if (latest?.activePlayer && latest.activePlayer !== myNum) {
+    applyRoomSnapshot(latest);
+    return;
+  }
+
   sfx.buzzer();
-  state.activePlayer = playerNum;
+  state.activePlayer = myNum;
   clearInterval(state.hintInterval); state.hintInterval = null;
   updateBuzzersUI();
 
-  const name = playerNum === 1 ? state.p1Name : state.p2Name;
-  el("activePlayerTag").textContent = `🔔 دور: ${name}`;
-  el("activePlayerTag").className = playerNum === 1
-    ? "px-4 py-1.5 rounded-full text-sm font-black mb-3 bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-    : "px-4 py-1.5 rounded-full text-sm font-black mb-3 bg-rose-500/20 text-rose-300 border border-rose-500/40";
+  await ROOM_SYNC.sendPatch(state.roomCode, {
+    activePlayer: myNum,
+    answerStartedAt: Date.now()
+  });
 
-  el("answerInput").value = "";
-  el("answerOverlay").classList.remove("hidden-screen");
-  setTimeout(() => el("answerInput").focus(), 50);
-
-  state.answerTimeLeft = ANSWER_DURATION_MS;
-  el("answerProgressBar").style.width = "100%";
-  el("answerTimerText").textContent = "10 ث";
-  state.answerInterval = setInterval(() => {
-    state.answerTimeLeft -= 100;
-    el("answerProgressBar").style.width = Math.max(0, (state.answerTimeLeft / ANSWER_DURATION_MS) * 100) + "%";
-    el("answerTimerText").textContent = Math.ceil(Math.max(0, state.answerTimeLeft) / 1000) + " ث";
-    if (state.answerTimeLeft <= 0) handleWrong(playerNum, "انتهى وقت الإجابة!");
-  }, 100);
+  openAnswerOverlayFor(myNum);
 }
 
 function handleWrong(playerNum, msg) {
@@ -586,11 +674,24 @@ function handleWrong(playerNum, msg) {
   state.activePlayer = null;
   el("answerOverlay").classList.add("hidden-screen");
   updateBuzzersUI();
-  ROOM_SYNC.sendPatch(state.roomCode, { lockedPlayers: state.lockedPlayers });
 
-  if (state.lockedPlayers[1] && state.lockedPlayers[2]) {
+  const bothLocked = state.lockedPlayers[1] && state.lockedPlayers[2];
+  const wrongMsg = bothLocked
+    ? `لم يصب أي فريق! الإجابة: "${state.currentWordObj.word}"`
+    : `${msg} (${playerNum === 1 ? state.p1Name : state.p2Name})`;
+
+  ROOM_SYNC.sendPatch(state.roomCode, {
+    lockedPlayers: state.lockedPlayers,
+    activePlayer: null,
+    roundEnded: bothLocked,
+    roundMessage: wrongMsg,
+    roundWinner: null
+  });
+
+  if (bothLocked) {
     finishRound(null, `لم يصب أي فريق! الإجابة: "${state.currentWordObj.word}"`);
   } else {
+    renderRoundFeedback(null, wrongMsg);
     state.hintTimeLeft = HINT_DURATION_MS;
     startHintTimer();
   }
@@ -601,18 +702,23 @@ function finishRound(winner, msg) {
   state.roundEnded = true;
   state.roundActive = false;
   state.activePlayer = null;
+  state.roundMessage = msg;
+  state.roundWinner = winner;
   updateBuzzersUI();
-
-  const box = el("roundFeedbackBox");
-  box.classList.remove("hidden-screen", "bg-emerald-500/15", "border-emerald-500/40", "bg-slate-800/80", "border-slate-600");
-  box.classList.add(winner ? "bg-emerald-500/15" : "bg-slate-800/80", winner ? "border-emerald-500/40" : "border-slate-600");
-  el("feedbackTitle").textContent = winner ? `🎉 ${msg}` : `⏱️ ${msg}`;
-  el("feedbackSub").textContent = "استعد للجولة التالية...";
+  renderRoundFeedback(winner, msg);
 
   if (!state.isHost) return;
 
   if (state.currentRound >= state.totalRounds) {
-    ROOM_SYNC.sendPatch(state.roomCode, { status: "finished", p1Score: state.p1Score, p2Score: state.p2Score, roundEnded: true });
+    ROOM_SYNC.sendPatch(state.roomCode, {
+      status: "finished",
+      p1Score: state.p1Score,
+      p2Score: state.p2Score,
+      activePlayer: null,
+      roundEnded: true,
+      roundMessage: msg,
+      roundWinner: winner
+    });
     state.nextRoundTimeout = setTimeout(endMatch, 2200);
     return;
   }
@@ -627,9 +733,12 @@ function finishRound(winner, msg) {
     state.currentRound += 1;
     state.revealedHints = 1;
     state.lastRenderedHints = 0;
+    state.activePlayer = null;
     state.lockedPlayers = { 1: false, 2: false };
     state.roundEnded = false;
     state.roundActive = true;
+    state.roundMessage = "";
+    state.roundWinner = null;
     state.hintTimeLeft = HINT_DURATION_MS;
     syncRoundState();
     startHintTimer();
@@ -711,7 +820,8 @@ if (el("extraHintBtn")) {
 
 el("answerForm").addEventListener("submit", (e) => {
   e.preventDefault();
-  if (state.activePlayer === null || state.roundEnded || !state.currentWordObj) return;
+  const myNum = getMyPlayerNum();
+  if (state.activePlayer !== myNum || state.roundEnded || !state.currentWordObj) return;
   const guess = el("answerInput").value.trim();
   const p = state.activePlayer;
   if (isCorrectGuess(guess, state.currentWordObj)) {
@@ -721,8 +831,16 @@ el("answerForm").addEventListener("submit", (e) => {
     if (p === 1) state.p1Score += pts; else state.p2Score += pts;
     updateScoresUI();
     sfx.correct();
-    ROOM_SYNC.sendPatch(state.roomCode, { p1Score: state.p1Score, p2Score: state.p2Score });
-    finishRound(p, `إجابة صحيحة من ${p === 1 ? state.p1Name : state.p2Name}! (+${pts})`);
+    const winMsg = `إجابة صحيحة من ${p === 1 ? state.p1Name : state.p2Name}! (+${pts})`;
+    ROOM_SYNC.sendPatch(state.roomCode, {
+      p1Score: state.p1Score,
+      p2Score: state.p2Score,
+      activePlayer: null,
+      roundEnded: true,
+      roundWinner: p,
+      roundMessage: winMsg
+    });
+    finishRound(p, winMsg);
   } else {
     handleWrong(p, "إجابة خاطئة!");
   }
@@ -731,8 +849,9 @@ el("answerForm").addEventListener("submit", (e) => {
 window.addEventListener("keydown", (e) => {
   if (el("gameScreen").classList.contains("hidden-screen") || document.activeElement === el("answerInput")) return;
   const k = e.key.toLowerCase();
-  if (k === "a" || k === "ش") triggerBuzzer(1);
-  if (k === "l" || k === "م") triggerBuzzer(2);
+  const myNum = getMyPlayerNum();
+  if ((k === "a" || k === "ش") && myNum === 1) triggerBuzzer(1);
+  if ((k === "l" || k === "م") && myNum === 2) triggerBuzzer(2);
 });
 
 document.addEventListener("visibilitychange", async () => {
